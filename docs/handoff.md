@@ -1,0 +1,156 @@
+# Handoff — SISMO sensor node firmware (nRF5340)
+
+Handoff for Claude Code in VS Code. Read this file fully before writing any code.
+Living spec (French, source of truth for decisions): "Spec — Plateforme ZUBoard : Vibrations (Phase 1) et Sonar (Phase 2)", https://claude.ai/artifact/FpecySwMNStNasRP8cnCbr, section "Étape B — 4 capteurs sans fil".
+
+Prepared 2026-12-14. The nRF5340 DK is ordered but may not have arrived yet: anything that can be built and tested on `native_sim` should be.
+
+## 1. Context
+
+SISMO is Phase 1 of a ZUBoard 1CG project: measure vibrations on a Hyundai Ioniq 5 (recurring vibration around 118 km/h) to find which wheel is out of balance. Four wireless sensor nodes, one near each wheel, each with an ADXL313 accelerometer, record full-rate data to local flash and stream a live spectrum preview to the ZUBoard over Bluetooth LE. The ZUBoard (backend, simulator and web page already working, repo `C:\git\SISMO_web`) displays results on a phone.
+
+This repo is the **node firmware only**. The receiver (nRF52840 Dongle on the ZUBoard) is a separate, later project.
+
+## 2. Hardware
+
+| Item | Choice | Notes |
+| --- | --- | --- |
+| MCU | nRF5340 (Nordic) | App core: Cortex-M33 at 128 MHz, FPU, 1 MB flash, 512 KB RAM. Network core runs the BLE controller. |
+| Dev board | nRF5340 DK (onboard J-Link) | Board target `nrf5340dk/nrf5340/cpuapp`. The DK has an onboard 64 Mbit QSPI flash (MX25R64): use it for logging until the external flash is wired. |
+| Accelerometer | ADXL313 on EVAL-ADXL313-Z | 4-wire SPI only (no 3-wire), INT1 only (INT2 not connected on the eval board). |
+| Log flash (target) | Winbond W25Q512JV, 512 Mbit / 64 MB | SPI NOR, **4-byte addressing** required. 4 KB erase sectors. |
+| Receiver | nRF52840 Dongle on the ZUBoard (BLE central) | Out of scope here. |
+| Power (later) | Single-cell protected LiPo, 200–500 mAh | Charger not chosen yet (nPM1100 / nPM1300 / BQ25180 / BQ24074 / MCP73833). Battery level command must exist; return "unsupported" until a gauge exists. |
+| Final module (later) | Raytac MDBT53-DB-40, Fanstel BT40F, or factory-assembled board | Keep board-specific code in devicetree overlays so changing module is an overlay change. |
+
+Environment: on the node, near the wheel, outside the car. Must operate down to −15 °C. Never charges below 0 °C (hardware charger thermistor handles this, not firmware).
+
+## 3. Requirements
+
+| Area | Requirement |
+| --- | --- |
+| Sampling | ADXL313 at 3200 Hz, 3 axes, 16-bit per axis = 19.2 KB/s. Rate configurable by command (at least 1600 and 3200 Hz), **only between sessions**. |
+| Range | Configurable ±0.5 / ±1 / ±2 / ±4 g. |
+| Recording | Every sample logged to flash. Target ~20 min per drive (~23 MB raw, ~25 MB with headers). |
+| Live preview | 2048-point real FFT per axis on the node (a new frame every 0.64 s at 3200 Hz). Send only the 0–200 Hz band as 16-bit or log-scaled magnitudes. Alternative mode: low-pass filtered, decimated raw samples. **Always low-pass before decimating.** Filter coefficients from a small per-rate lookup table. |
+| Radio | BLE peripheral, 2M PHY, max MTU and data length extension. Preview bandwidth ~2 KB/s per node. |
+| Download | Same command protocol over BLE and USB. USB = CDC-ACM serial port (nRF5340 native USB), **not** a mass-storage/FAT drive. |
+| Time sync | Each block header carries a synced timestamp. Sync method (proposed, not validated): central sends periodic beacons, node captures radio events in a hardware timer via DPPI, corrects local clock. Target: a few µs (one sample = 312 µs at 3200 Hz). Start from Nordic's timeslot-based time-sync sample. |
+| RAM budget | FFT working set ≤ ~100 KB (3 axes, double-buffered, float). |
+| Power | Target average ≤ 10 mA total while recording. |
+| Updates | MCUboot, DFU over BLE and USB (Zephyr MCUmgr). |
+
+## 4. Flash log format
+
+Raw append-only log, no filesystem.
+
+- Flash split into 4 KB blocks (erase sector size).
+- Reserved area at the start: session index (session ID, start time, first block, block count, node ID). Keep it small and rewritable; the log must still be recoverable by scanning block headers if the index is lost or stale.
+- Each block = header + packed samples (x, y, z as int16, little-endian), filling the rest of the block.
+
+Header fields (exact sizes to be designed; propose them in `docs/log_format.md` before coding):
+
+| Field | Purpose |
+| --- | --- |
+| Magic number | Identify a valid block |
+| Format version | Allow the format to evolve |
+| Session ID | Tie the block to its recording |
+| Sequence number | Order blocks within a session |
+| Timestamp of first sample | Synced time base shared by the 4 nodes |
+| Sample rate (and range) | Rebuild each sample's time; logs stay self-describing when the rate changes |
+| Sample count | Last block of a session may be partial |
+| CRC (CRC-32 over header + payload) | Detect incomplete or corrupted blocks |
+
+Behaviour: writing is append-only. If power fails mid-drive, only the last partial block is lost. Erase is done ahead of the write pointer, never in the sampling path.
+
+## 5. Command protocol
+
+One binary protocol, one parser, two transports (a BLE GATT characteristic pair and USB CDC-ACM). Propose the framing in `docs/protocol.md` before coding; suggested: `[length][command ID][request seq][payload][CRC-16]`, with a response carrying the same seq and a status code.
+
+| Group | Command | Detail |
+| --- | --- | --- |
+| Recording | Start | Optional duration or session name |
+| Recording | Stop | Closes the current session |
+| Recording | Status | Recording or not, current session, free flash |
+| Recording | Start all | Broadcast by the ZUBoard so all 4 nodes start the same session |
+| Sessions | List | Sessions in the index |
+| Sessions | Read | One session or a range of blocks (bulk transfer) |
+| Sessions | Erase session | Erase one session's blocks |
+| Sessions | Erase all | Requires a confirmation code, so a stray packet cannot wipe the logs |
+| Config | Sample rate | Get/set, e.g. 1600 or 3200 Hz; refused while recording |
+| Config | ADXL313 range | ±0.5, ±1, ±2, ±4 g |
+| Config | Preview mode | Decimated raw or FFT; FFT band |
+| Config | Node identity | Node ID and wheel position (e.g. front left); persisted (Zephyr settings) |
+| Sync | Sync beacon | Sent by the central |
+| Sync | Get time | Check clock offset |
+| Health | Battery | Level and voltage ("unsupported" until hardware exists) |
+| Health | Temperature | Node temperature (nRF internal TEMP sensor is fine) |
+| Health | Version | Firmware version |
+| Health | Self-test | Reads ADXL313 IDs, checks flash |
+| Maintenance | Reboot | |
+| Maintenance | Firmware update | Enter DFU mode (MCUboot / MCUmgr) |
+
+## 6. Software stack and conventions
+
+- nRF Connect SDK (Zephyr RTOS), built with sysbuild so the network core image (BLE controller) is included. Use the NCS version installed by the nRF Connect for VS Code extension; record the exact version in `README.md` and pin it (west manifest or documented version).
+- Devicetree overlays for all pins and buses; Kconfig fragments for features (`prj.conf`, plus overlays such as `usb.conf`, `debug.conf`).
+- CMSIS-DSP for filtering and FFT (`arm_rfft_fast_f32`, `arm_fir_decimate_f32` or biquads).
+- Coding standard: **BARR-C style plus a MISRA-inspired subset** (same as the existing ADXL313 driver). Fixed-width integer types, no dynamic allocation after init, every return code checked.
+- Unit tests with Zephyr `ztest`, runnable on `native_sim` (log format, CRC, protocol parser, DSP chain with synthetic sines). Hardware-dependent code behind small interfaces so it can be faked.
+- Keep the sampling path (ADXL313 FIFO read → ring buffer) at the highest priority; flash writes, DSP and BLE run in lower-priority threads fed by queues. The sampling path must never block on flash or radio.
+
+## 7. Existing code to reuse: ADXL313 driver
+
+A C driver for the ADXL313 already exists and works on the ZUBoard ARM core (Vitis). It is bus-agnostic (SPI/I2C transport layer), with optional FIFO, configurable init (bandwidth, resolution, sensitivity, activity detection, no inactivity), offset calibration via the OFS registers (board flat, Z = +1 g), output in mg.
+
+It has already been copied unchanged into `lib/adxl313/` from `C:\git\vitis_wsp_2025\hello_world\src\adxl313` (the original stays the reference). The core is bus-agnostic through `adxl313_bus_t` (`read`/`write` callbacks with a `ctx`, see `adxl313.h`). `adxl313_port_xspi.*` is the Xilinx AXI Quad SPI port and `main_probe.*` the Vitis probe app: keep them as references only, do not build them. The datasheet and eval-board schematic are in `docs/datasheets/`. Port by replacing only the transport layer with Zephyr's SPI API (`spi_dt_spec`, SPI mode 3) and INT1 with a Zephyr GPIO interrupt. Register logic, FIFO handling and motion detection must stay the same. Zephyr has an ADXL345 driver but may not have an ADXL313 one: do not switch to a different driver without asking.
+
+## 8. Suggested repo layout
+
+```
+SISMO_node/
+  CMakeLists.txt  prj.conf  sysbuild.conf  Kconfig
+  boards/nrf5340dk_nrf5340_cpuapp.overlay
+  lib/adxl313/            # existing driver (copied) + new adxl313_port_zephyr.c
+  src/
+    main.c
+    sampling/             # FIFO read thread, ring buffer, timestamps
+    log/                  # block log, session index, flash backend
+    dsp/                  # filter, decimation, FFT, band extraction
+    protocol/             # framing, parser, command handlers
+    transport/ble/        # GATT service, preview notify, bulk read
+    transport/usb/        # CDC-ACM
+    timesync/
+  tests/                  # ztest suites for native_sim
+  docs/handoff.md  docs/log_format.md  docs/protocol.md  docs/wiring.md
+  docs/datasheets/        # ADXL313 datasheet, EVAL-ADXL313-Z schematic
+  README.md
+```
+
+## 9. Plan (do in order, one step at a time; stop and report after each)
+
+1. **Toolchain and skeleton.** Create the repo, build a minimal app for `nrf5340dk/nrf5340/cpuapp` with sysbuild, logging over the DK's J-Link virtual COM port. Also build the test suite for `native_sim`. Done when both build and a test passes.
+2. **Design docs.** Write `docs/log_format.md` (exact header layout, sizes, samples per block, index layout) and `docs/protocol.md` (framing, command IDs, status codes, bulk transfer). Show them to Denis before implementing.
+3. **Log format + protocol parser, host-tested.** Implement both against an in-memory flash fake, with ztest coverage: append, power-loss recovery by header scan, CRC failures, erase-all confirmation, rate change refused while recording.
+4. **DSP chain, host-tested.** Low-pass + decimation and 2048-point FFT with 0–200 Hz band extraction. Test with synthetic sines (e.g. 15 Hz, a typical wheel frequency at 118 km/h, plus out-of-band noise) at 1600 and 3200 Hz.
+5. **ADXL313 on the DK.** Wire the EVAL-ADXL313-Z to the DK over SPI (document pins in `docs/wiring.md`), read the device and part IDs (check expected values against the datasheet), then FIFO streaming at 3200 Hz with an INT1 watermark interrupt. Done when the sample count over 10 s matches 3200 Hz within the ADXL313's rate tolerance.
+6. **Logging to the DK's onboard QSPI flash.** Full sessions, recovery after a reset mid-recording. Keep the flash backend swappable for the W25Q512JV (4-byte addressing) later.
+7. **USB CDC-ACM transport.** Commands and bulk session download from a small Python PC tool (`tools/sismo_dl.py`) that checks CRCs and exports CSV.
+8. **BLE transport.** GATT service: command write, response notify, preview notify, bulk read; 2M PHY, large MTU. Test with nRF Connect for Mobile or a Python `bleak` script.
+9. **Time sync.** Only after a central exists (nRF52840 Dongle project). Until then, stub the timestamp source behind an interface so it can be swapped.
+10. **MCUboot + DFU** over USB and BLE.
+
+## 10. Rules for working on this repo
+
+- Change code only when asked; propose design choices and wait for approval on anything listed as open below.
+- Never hard-code pins: devicetree only.
+- Measure, don't assume: report real numbers (sample rate, RAM use from the build map, flash throughput, current if measured).
+- Keep the spec in sync: at the end of each step, summarize what changed so Denis can update the spec.
+
+## 11. Open questions (do not decide alone)
+
+- Exact block header layout and protocol framing (step 2).
+- Validation of the DPPI beacon sync, and node behaviour when beacons are missed.
+- Charger chip (affects battery commands and power management).
+- Final module (MDBT53-DB-40, BT40F or assembled board): affects the board overlay only.
+- Enclosure IP67 and the sealed USB-C connector or cap model.
