@@ -1,0 +1,8 @@
+/*
+ * SISMO node: nRF5340 DK (app core) board overlay.
+ *
+ * All pins and buses are defined here, never in C code. The ADXL313
+ * (SPI, INT1) and the log flash are added in later steps; see
+ * docs/wiring.md. Switching to the final module means writing a new
+ * overlay, not changing the sources.
+ */

@@ -1,0 +1,3 @@
+# SISMO node application Kconfig. Project options will be added here.
+
+source "Kconfig.zephyr"
