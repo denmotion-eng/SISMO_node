@@ -9,7 +9,7 @@ Prepared 2026-12-14. The nRF5340 DK is ordered but may not have arrived yet: any
 
 SISMO is Phase 1 of a ZUBoard 1CG project: measure vibrations on a Hyundai Ioniq 5 (recurring vibration around 118 km/h) to find which wheel is out of balance. Four wireless sensor nodes, one near each wheel, each with an ADXL313 accelerometer, record full-rate data to local flash and stream a live spectrum preview to the ZUBoard over Bluetooth LE. The ZUBoard (backend, simulator and web page already working, repo `C:\git\SISMO_web`) displays results on a phone.
 
-This repo is the **node firmware only**. The receiver (nRF52840 Dongle on the ZUBoard) is a separate, later project.
+This repo is the **node firmware only**. The receiver (Seeed XIAO nRF52840 on the ZUBoard, Zephyr board `xiao_ble`) is a separate, later project.
 
 ## 2. Hardware
 
@@ -19,8 +19,10 @@ This repo is the **node firmware only**. The receiver (nRF52840 Dongle on the ZU
 | Dev board | nRF5340 DK (onboard J-Link) | Board target `nrf5340dk/nrf5340/cpuapp`. The DK has an onboard 64 Mbit QSPI flash (MX25R64): use it for logging until the external flash is wired. |
 | Accelerometer | ADXL313 on EVAL-ADXL313-Z | 4-wire SPI only (no 3-wire), INT1 only (INT2 not connected on the eval board). |
 | Log flash (target) | Winbond W25Q512JV, 512 Mbit / 64 MB | SPI NOR, **4-byte addressing** required. 4 KB erase sectors. |
-| Receiver | nRF52840 Dongle on the ZUBoard (BLE central) | Out of scope here. |
+| Receiver | Seeed XIAO nRF52840 (DigiKey 1597-102010448-ND) on the ZUBoard over USB-C (BLE central) | Out of scope here. Replaces the out-of-stock Nordic nRF52840 Dongle. Zephyr board `xiao_ble`; no onboard debugger (UF2 bootloader, or SWD through the DK's Debug out header). |
 | Power (later) | Single-cell protected LiPo, 200–500 mAh | Charger not chosen yet (nPM1100 / nPM1300 / BQ25180 / BQ24074 / MCP73833). Battery level command must exist; return "unsupported" until a gauge exists. |
+| Temperature sensor | TI TMP1075DR (SOIC-8) on I2C, on a breakout | 3.3 V rail only. A0/A1/A2 to GND (address 0x48), 4.7–5 kΩ pull-ups on SDA/SCL, 0.01–0.1 µF bypass. ALERT unused for now. LM75-compatible: check which Zephyr driver accepts it. Datasheet: https://www.ti.com/lit/ds/symlink/tmp1075.pdf |
+| Humidity sensor (optional, later) | e.g. Sensirion SHT40 with PTFE membrane, same I2C bus (address 0x44) | For enclosure leak detection. Not fitted yet: code must work without it and report "not present". |
 | Final module (later) | Raytac MDBT53-DB-40, Fanstel BT40F, or factory-assembled board | Keep board-specific code in devicetree overlays so changing module is an overlay change. |
 
 Environment: on the node, near the wheel, outside the car. Must operate down to −15 °C. Never charges below 0 °C (hardware charger thermistor handles this, not firmware).
@@ -84,7 +86,7 @@ One binary protocol, one parser, two transports (a BLE GATT characteristic pair 
 | Sync | Sync beacon | Sent by the central |
 | Sync | Get time | Check clock offset |
 | Health | Battery | Level and voltage ("unsupported" until hardware exists) |
-| Health | Temperature | Node temperature (nRF internal TEMP sensor is fine) |
+| Health | Temperature | Enclosure temperature from the TMP1075 (one-shot reading, sensor kept in shutdown otherwise), plus humidity when the optional sensor is present. nRF internal TEMP sensor only as a fallback: it reads the die, warmer than the enclosure. |
 | Health | Version | Firmware version |
 | Health | Self-test | Reads ADXL313 IDs, checks flash |
 | Maintenance | Reboot | |
@@ -133,11 +135,11 @@ SISMO_node/
 2. **Design docs.** Write `docs/log_format.md` (exact header layout, sizes, samples per block, index layout) and `docs/protocol.md` (framing, command IDs, status codes, bulk transfer). Show them to Denis before implementing.
 3. **Log format + protocol parser, host-tested.** Implement both against an in-memory flash fake, with ztest coverage: append, power-loss recovery by header scan, CRC failures, erase-all confirmation, rate change refused while recording.
 4. **DSP chain, host-tested.** Low-pass + decimation and 2048-point FFT with 0–200 Hz band extraction. Test with synthetic sines (e.g. 15 Hz, a typical wheel frequency at 118 km/h, plus out-of-band noise) at 1600 and 3200 Hz.
-5. **ADXL313 on the DK.** Wire the EVAL-ADXL313-Z to the DK over SPI (document pins in `docs/wiring.md`), read the device and part IDs (check expected values against the datasheet), then FIFO streaming at 3200 Hz with an INT1 watermark interrupt. Done when the sample count over 10 s matches 3200 Hz within the ADXL313's rate tolerance.
+5. **ADXL313 on the DK.** Wire the EVAL-ADXL313-Z to the DK over SPI (document pins in `docs/wiring.md`), read the device and part IDs (check expected values against the datasheet), then FIFO streaming at 3200 Hz with an INT1 watermark interrupt. Done when the sample count over 10 s matches 3200 Hz within the ADXL313's rate tolerance. Then add the TMP1075 on the DK's Arduino I2C pins (devicetree overlay, document pins in `docs/wiring.md`): done when a one-shot reading matches room temperature within about 1 °C.
 6. **Logging to the DK's onboard QSPI flash.** Full sessions, recovery after a reset mid-recording. Keep the flash backend swappable for the W25Q512JV (4-byte addressing) later.
 7. **USB CDC-ACM transport.** Commands and bulk session download from a small Python PC tool (`tools/sismo_dl.py`) that checks CRCs and exports CSV.
 8. **BLE transport.** GATT service: command write, response notify, preview notify, bulk read; 2M PHY, large MTU. Test with nRF Connect for Mobile or a Python `bleak` script.
-9. **Time sync.** Only after a central exists (nRF52840 Dongle project). Until then, stub the timestamp source behind an interface so it can be swapped.
+9. **Time sync.** Only after a central exists (XIAO nRF52840 receiver project). Until then, stub the timestamp source behind an interface so it can be swapped.
 10. **MCUboot + DFU** over USB and BLE.
 
 ## 10. Rules for working on this repo
@@ -151,6 +153,7 @@ SISMO_node/
 
 - Exact block header layout and protocol framing (step 2).
 - Validation of the DPPI beacon sync, and node behaviour when beacons are missed.
-- Charger chip (affects battery commands and power management).
+- Charger chip (affects battery commands and power management). Bench setup uses the Adafruit 4755 (BQ24074) breakout.
+- Whether to fit the optional humidity sensor (SHT40) for leak detection.
 - Final module (MDBT53-DB-40, BT40F or assembled board): affects the board overlay only.
 - Enclosure IP67 and the sealed USB-C connector or cap model.
