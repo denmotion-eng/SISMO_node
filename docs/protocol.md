@@ -1,0 +1,439 @@
+# Command protocol (v1)
+
+Status: **approved v1** (plan step 2, approved by Denis 2026-12-19). Implementation starts in step 3.
+Decisions marked **P-n** were accepted as proposed and are listed at the end. Block and session
+formats are in [log_format.md](log_format.md).
+
+## 1. Principles
+
+- One binary protocol and one parser, carried by two transports: BLE GATT
+  and USB CDC-ACM. A frame has the same bytes on both.
+- The host (ZUBoard central, PC tool) sends **requests**. The node sends
+  one **response** per request and, on its own, **events** (preview data,
+  bulk download data).
+- All multi-byte fields are little-endian. Strings are UTF-8, zero-padded
+  to a fixed size.
+- Times are i64 µs on the same time base as the log (`t0_us`, see
+  log_format.md 3.3).
+
+## 2. Frame
+
+```
+Request  (host → node):  | len u16 | id u8 | seq u8 |               payload | crc16 u16 |
+Response (node → host):  | len u16 | id u8 | seq u8 | status u8   | payload | crc16 u16 |
+Event    (node → host):  | len u16 | id u8 | seq u8 | status u8=0 | payload | crc16 u16 |
+```
+
+- `len`: total frame length in bytes, from `len` to `crc16` inclusive.
+  - Minimum is 6 for a request and 7 from the node.
+  - The maximum depends on the transport (section 3). The node reports it in
+    `GET_VERSION`.
+- `id`: command ID (section 5). A response carries the ID of its request.
+  Events use their own IDs (0xE0–0xEF). The direction tells requests from
+  responses, so no reply bit is needed.
+- `seq`: chosen by the host and echoed in the response. For events it is a
+  per-stream counter, so the host can detect a lost event.
+- `status`: section 4.
+- `crc16`: CRC-16/CCITT-FALSE over every byte from `len` up to the end of the
+  payload:
+  - polynomial 0x1021, init 0xFFFF, not reflected, no final XOR;
+  - Zephyr: `crc16_itu_t(0xFFFF, …)`; Python: `binascii.crc_hqx(data, 0xFFFF)`.
+
+Error handling:
+
+- A frame with a bad CRC or an impossible `len` is **dropped without a
+  reply**, because its `seq` cannot be trusted. The host retries after a
+  timeout (proposal: 1 s, 3 tries).
+- **Retries are safe**: the node remembers the last `(id, seq)` and its
+  response per transport. A repeated request is answered from that copy and
+  not executed again, so a retried Start does not open a second session.
+
+## 3. Transports
+
+### 3.1 USB CDC-ACM
+
+The serial line is a byte stream, so each frame is COBS-encoded and
+followed by a 0x00 delimiter.
+
+- After any error the receiver resyncs at the next 0x00.
+- Overhead: at most 1 byte per 254, plus the delimiter.
+- Maximum frame: 4200 bytes, enough for a whole 4096-byte log block in one
+  `BULK_DATA` event.
+
+### 3.2 BLE GATT
+
+One frame per ATT write or notification, with no extra wrapping, because the
+link layer already delimits packets.
+
+- Maximum frame = negotiated ATT MTU − 3. With 2M PHY, data length extension
+  and a large MTU this is several hundred bytes; the node sizes events to
+  fit.
+- Sketch for step 8, one custom service:
+
+| Characteristic | Properties | Carries |
+| --- | --- | --- |
+| Command | write without response | Requests |
+| Response | notify | Responses |
+| Preview | notify | `PREVIEW_*` events |
+| Bulk | notify | `BULK_*` events |
+
+Keeping preview and bulk on their own characteristics lets the central
+subscribe only to what it needs. Bulk download competes with preview for
+airtime; the node pauses preview during a download (**P-4**).
+
+## 4. Status codes
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| 0x00 | `OK` | |
+| 0x01 | `UNKNOWN_CMD` | Unknown `id` |
+| 0x02 | `BAD_LENGTH` | Payload length wrong for this command |
+| 0x03 | `BAD_PARAM` | Value out of range (e.g. rate 1000 Hz) |
+| 0x04 | `RECORDING` | Refused while recording (rate, range, erase, read) |
+| 0x05 | `NOT_RECORDING` | Stop while idle |
+| 0x06 | `NOT_FOUND` | Unknown session |
+| 0x07 | `EXISTS` | Session ID already on the node |
+| 0x08 | `FLASH_FULL` | No room to start, or to continue |
+| 0x09 | `FLASH_ERROR` | Flash read, program or erase failed |
+| 0x0A | `SENSOR_ERROR` | ADXL313 or I2C sensor did not answer |
+| 0x0B | `UNSUPPORTED` | Not available on this hardware (battery before a gauge exists) |
+| 0x0C | `BAD_CONFIRM` | Erase-all confirmation wrong or expired |
+| 0x0D | `BUSY` | Another long operation is running (download, erase) |
+| 0x0E | `NOT_SYNCED` | Needs a synced clock (Start all with a start time) |
+| 0x0F | `INTERNAL` | Anything else; details in the node log |
+
+## 5. Commands
+
+| ID | Name | Group |
+| --- | --- | --- |
+| 0x10 | `GET_VERSION` | Health |
+| 0x11 | `GET_BATTERY` | Health |
+| 0x12 | `GET_ENVIRONMENT` | Health |
+| 0x13 | `SELF_TEST` | Health |
+| 0x20 | `REC_START` | Recording |
+| 0x21 | `REC_START_ALL` | Recording |
+| 0x22 | `REC_STOP` | Recording |
+| 0x23 | `REC_STATUS` | Recording |
+| 0x30 | `SESS_LIST` | Sessions |
+| 0x31 | `SESS_READ` | Sessions |
+| 0x32 | `SESS_READ_ABORT` | Sessions |
+| 0x33 | `SESS_ERASE` | Sessions |
+| 0x34 | `ERASE_ALL_PREPARE` | Sessions |
+| 0x35 | `ERASE_ALL_CONFIRM` | Sessions |
+| 0x40 | `GET_RATE` | Config |
+| 0x41 | `SET_RATE` | Config |
+| 0x42 | `GET_RANGE` | Config |
+| 0x43 | `SET_RANGE` | Config |
+| 0x44 | `GET_PREVIEW` | Config |
+| 0x45 | `SET_PREVIEW` | Config |
+| 0x46 | `GET_IDENTITY` | Config |
+| 0x47 | `SET_IDENTITY` | Config |
+| 0x50 | `SYNC_BEACON` | Sync |
+| 0x51 | `GET_TIME` | Sync |
+| 0x60 | `REBOOT` | Maintenance |
+| 0x61 | `ENTER_DFU` | Maintenance |
+| 0xE0 | `PREVIEW_FFT` | Event |
+| 0xE1 | `PREVIEW_RAW` | Event |
+| 0xE2 | `BULK_DATA` | Event |
+| 0xE3 | `BULK_END` | Event |
+
+Payloads below list fields in order, with no padding. "Response" is the
+payload after `status`, present only when `status` is `OK` unless stated
+otherwise.
+
+### 5.1 Health
+
+**`GET_VERSION` (0x10)**: request empty.
+
+Response:
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| u8 | `major` | |
+| u8 | `minor` | |
+| u8 | `patch` | |
+| u8 | `protocol_version` | 1 |
+| char[8] | `extra` | e.g. `dev` |
+| char[8] | `git_hash` | |
+| u16 | `max_frame_len` | For the transport that asked |
+
+**`GET_BATTERY` (0x11)**: request empty.
+- Until a fuel gauge exists the status is `UNSUPPORTED`, with no payload.
+- Later the response will be: u16 `mv`, u8 `percent`, u8 `charging`.
+
+**`GET_ENVIRONMENT` (0x12)**: request empty. The TMP1075 is woken for one
+one-shot conversion, about 5–7 ms, then goes back to shutdown.
+
+Response:
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| u8 | `temp_source` | 0 none, 1 TMP1075, 2 nRF die sensor (fallback) |
+| i16 | `temp_centi_c` | °C × 100 from `temp_source` |
+| i16 | `die_centi_c` | nRF die temperature, always reported |
+| u8 | `humidity_state` | 0 OK, 1 not present, 2 error |
+| u16 | `rh_centi_pct` | %RH × 100, valid only if `humidity_state` = 0 |
+
+The status is `OK` whenever some temperature is available. A missing SHT40 is
+normal (`humidity_state` = 1), not an error.
+
+**`SELF_TEST` (0x13)**: request empty. The response is always `OK` if the test
+ran. Results are in the payload:
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| u16 | `failed_mask` | bit 0 ADXL313 IDs, bit 1 ADXL313 data, bit 2 flash ID, bit 3 flash read-back, bit 4 TMP1075, bit 5 index valid |
+| u8 | `adxl_devid_ad` | As read |
+| u8 | `adxl_devid_mst` | As read |
+| u8 | `adxl_partid` | As read |
+| u8[3] | `flash_jedec_id` | As read |
+| u8 | `humidity_present` | |
+
+### 5.2 Recording
+
+**`REC_START` (0x20)**
+
+Request:
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| u32 | `session_id` | 0 = node picks highest + 1 |
+| u32 | `duration_s` | 0 = until Stop |
+| char[12] | `name` | Optional |
+
+Response: u32 `session_id`, u32 `first_block`.
+
+Possible errors: `RECORDING`, `EXISTS`, `FLASH_FULL`, `SENSOR_ERROR`, `BUSY`.
+
+**`REC_START_ALL` (0x21)**: the same request as `REC_START`, followed by i64
+`start_at_us`.
+- `start_at_us` = 0 means start now.
+- Otherwise the node starts when its synced clock reaches that time, so the 4
+  nodes start on the same sample period. That needs a synced clock, else
+  `NOT_SYNCED`.
+- The ZUBoard sends it to each node over its own connection, with the same
+  ID and start time (**P-1**).
+
+Response: as for `REC_START`.
+
+**`REC_STOP` (0x22)**: request empty.
+- Response: u32 `session_id`, u32 `block_count`, u32 `sample_count`.
+- Possible error: `NOT_RECORDING`.
+
+**`REC_STATUS` (0x23)**: request empty.
+
+Response:
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| u8 | `state` | 0 idle, 1 recording, 2 waiting for `start_at_us`, 3 downloading |
+| u32 | `session_id` | 0 if idle |
+| u32 | `blocks_written` | This session |
+| u32 | `gap_count` | Number of `GAP` blocks this session |
+| u32 | `free_blocks` | Erased or reusable blocks ahead of the write pointer |
+| u32 | `total_blocks` | Log size |
+| u16 | `rate_hz` | |
+| u8 | `range` | |
+| u8 | `time_synced` | |
+
+### 5.3 Sessions
+
+**`SESS_LIST` (0x30)**: request u8 `start_index`.
+
+Response: u8 `total`, u8 `count`, then `count` entries of 44 bytes. The node
+puts as many entries as fit in the frame; the host asks again from
+`start_index + count`.
+
+| Type | Field |
+| --- | --- |
+| u32 | `session_id` |
+| u32 | `first_block` |
+| u32 | `block_count` |
+| u32 | `sample_count` |
+| i64 | `start_us` |
+| u16 | `rate_hz` |
+| u8 | `range` |
+| u8 | `flags`: bit 0 open, 1 recovered, 2 time synced |
+| u8 | `node_id` |
+| u8 | `wheel` |
+| u16 | reserved |
+| char[12] | `name` |
+
+**`SESS_READ` (0x31)**: bulk download.
+
+Request:
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| u8 | `mode` | 0 = by session, 1 = raw block range |
+| u32 | `a` | Mode 0: `session_id`. Mode 1: first log block |
+| u32 | `b` | Mode 0: first `seq`. Mode 1: unused (0) |
+| u32 | `count` | Number of blocks; 0xFFFFFFFF = to the end |
+
+- Response: u32 `blocks_to_send`, u16 `chunk_len`.
+- Then the node streams `BULK_DATA` events and ends with one `BULK_END`.
+- Refused while recording (`RECORDING`) in v1 (**P-3**).
+
+**`BULK_DATA` (0xE2)** event: u32 `block` (log block number), u16 `offset`,
+then up to `chunk_len` bytes copied straight from flash.
+- Over USB a chunk is a whole block (offset 0, 4096 bytes).
+- Over BLE a block takes several chunks.
+- The host checks each block's CRC itself, against log_format.md.
+
+**`BULK_END` (0xE3)** event: u32 `blocks_sent`, u8 `reason` (0 done, 1
+aborted, 2 flash error).
+
+To retry a bad block, the host sends a new `SESS_READ` with mode 1 for just
+that block. There is no windowed ACK: USB and BLE notifications are already
+reliable and ordered at link level, and the CRC catches the rest.
+
+Target throughput: about 100 kB/s over BLE (25 MB in about 4 min, as in the
+spec). Over USB, more than 420 kB/s is needed for "25 MB in under a minute".
+Measure both in steps 7 and 8.
+
+**`SESS_READ_ABORT` (0x32)**: request empty. The node stops after the current
+chunk and sends `BULK_END` with `reason` 1.
+
+**`SESS_ERASE` (0x33)**: request u32 `session_id`.
+- It marks the session deleted (log_format.md section 6, rule 6). Instant.
+- Possible errors: `NOT_FOUND`, `RECORDING`.
+
+**`ERASE_ALL_PREPARE` (0x34)**: request empty.
+- Response: u32 `nonce`, random and valid for 10 s.
+- Possible error: `RECORDING`.
+
+**`ERASE_ALL_CONFIRM` (0x35)**: request u32 `nonce`, u32 `code` = 0x45524153
+(`ERAS` in ASCII).
+- The node erases only if `nonce` matches the last `PREPARE` and the code
+  matches. Otherwise it returns `BAD_CONFIRM` and invalidates the nonce.
+- A single stray frame can never wipe the log: it takes two commands, a
+  fresh random value and a constant.
+
+### 5.4 Config
+
+All config is persisted with Zephyr settings (internal flash), not in the
+log. Rate and range changes are refused while recording (`RECORDING`).
+
+| Command | Request | Response |
+| --- | --- | --- |
+| `GET_RATE` 0x40 | — | u16 `rate_hz` |
+| `SET_RATE` 0x41 | u16 `rate_hz`: 1600 or 3200, else `BAD_PARAM` | — |
+| `GET_RANGE` 0x42 | — | u8 `range` (0–3, as in the log) |
+| `SET_RANGE` 0x43 | u8 `range` | — |
+| `GET_PREVIEW` 0x44 | — | as `SET_PREVIEW` request |
+| `SET_PREVIEW` 0x45 | see below | — |
+| `GET_IDENTITY` 0x46 | — | u8 `node_id`, u8 `wheel` |
+| `SET_IDENTITY` 0x47 | u8 `node_id` (1–254), u8 `wheel` (1 FL, 2 FR, 3 RL, 4 RR; same codes as the log) | — |
+
+`SET_PREVIEW` request:
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| u8 | `mode` | 0 off, 1 FFT, 2 decimated raw |
+| u8 | `axis_mask` | bit 0 x, 1 y, 2 z |
+| u16 | `fft_max_hz` | Upper edge of the band sent, 1–200, default 200 |
+| u8 | `fft_scale` | 0 linear, 1 log |
+| u16 | `raw_rate_hz` | Decimated rate, default 200 (the rate SISMO_web shows) |
+
+### 5.5 Sync
+
+**`SYNC_BEACON` (0x50)**: request i64 `central_time_us`, u32 `beacon_seq`.
+- **No response**, to save airtime.
+- Over GATT this only sets the clock coarsely (millisecond jitter). The
+  fine sync to a few µs is the radio-timer beacon of step 9, outside this
+  protocol (**P-2**).
+
+**`GET_TIME` (0x51)**: request empty.
+
+Response:
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| i64 | `now_us` | |
+| u8 | `sync_state` | 0 none, 1 coarse, 2 fine |
+| i32 | `last_correction_us` | |
+| u32 | `ms_since_sync` | |
+
+### 5.6 Maintenance
+
+**`REBOOT` (0x60)**: request empty. The node answers `OK`, closes any
+session properly, then reboots after about 100 ms.
+
+**`ENTER_DFU` (0x61)**: request empty. The node stops recording, then hands
+over to MCUmgr (SMP) for the firmware upload. The details depend on step 10:
+SMP has its own GATT service and its own USB serial channel.
+
+### 5.7 Preview events
+
+Both preview events start with this header:
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| u32 | `frame` | Frame counter |
+| i64 | `t_us` | Time of the first sample in the window |
+| u16 | `rate_hz` | |
+| u8 | `axis` | 0 x, 1 y, 2 z, 3 all (raw) |
+
+**`PREVIEW_FFT` (0xE0)**: after the header:
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| u16 | `n_fft` | 2048 |
+| u16 | `first_bin` | |
+| u16 | `n_bins` | |
+| u8 | `scale` | |
+| u16 or u8 | magnitudes | `n_bins` values |
+
+- One event per axis. A spectrum that does not fit in one frame is sent as
+  several events, each with its own `first_bin`.
+- Bin k is at k × `rate_hz` / `n_fft` Hz.
+- Linear scale: u16, amplitude in 0.1 mg units, so a sine of amplitude A mg
+  reads A. This is the same convention as SISMO_web's `mag_mg` (Hann window,
+  mean removed).
+- Log scale: u8, 0.5 dB steps from 0.01 mg.
+
+**`PREVIEW_RAW` (0xE1)**: after the header:
+
+| Type | Field |
+| --- | --- |
+| u16 | `lsb_per_g` |
+| u16 | `n` |
+| i16[3] × `n` | Samples, low-pass filtered then decimated |
+
+Preview bandwidth (frame overhead included):
+
+| Mode | Per axis | Total |
+| --- | --- | --- |
+| FFT at 3200 Hz | 129 bins (1.5625 Hz each) every 0.64 s | about 1.4 KB/s for 3 axes |
+| FFT at 1600 Hz | 257 bins (0.78 Hz each) every 1.28 s | about 1.3 KB/s for 3 axes |
+| Raw at 200 Hz | — | about 1.3 KB/s for 3 axes |
+
+All three are under the ~2 KB/s per node budget.
+
+## 6. Example
+
+`REC_STATUS` request with `seq` = 7. The CRC is shown as `cc cc`; the real
+value is computed in the step 3 tests.
+
+```
+06 00  23  07  cc cc
+```
+
+The node answers with the same `id` and `seq`, then `status` 00 and 25
+payload bytes, so `len` = 32 (0x20):
+
+```
+20 00  23  07  00  <25 payload bytes>  cc cc
+```
+
+## 7. Decisions (accepted 2026-12-19)
+
+| # | Question | Decision |
+| --- | --- | --- |
+| P-1 | "Start all" as a broadcast | v1: the ZUBoard sends `REC_START_ALL` to each connected node with the same ID and a common future `start_at_us`. A true radio broadcast (advertising) only if that proves too slow |
+| P-2 | Clock setting over the protocol | `SYNC_BEACON` gives a coarse time only; fine sync is step 9 and stays open in the handoff |
+| P-3 | Download while recording | Refuse in v1 (flash and radio bandwidth go to recording) |
+| P-4 | Preview during download | Paused automatically, resumed after `BULK_END` |
+| P-5 | USB framing | COBS + 0x00 delimiter (robust resync) rather than a start byte + length |
+| P-6 | Response to `SYNC_BEACON` | None |
+| P-7 | FFT magnitude units | 0.1 mg linear (u16), or 0.5 dB log (u8), selectable |
