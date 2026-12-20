@@ -32,7 +32,8 @@ Event    (node → host):  | len u16 | id u8 | seq u8 | status u8=0 | payload | 
   Events use their own IDs (0xE0–0xEF). The direction tells requests from
   responses, so no reply bit is needed.
 - `seq`: chosen by the host and echoed in the response. For events it is a
-  per-stream counter, so the host can detect a lost event.
+  per-stream counter, so the host can detect a lost event. Bulk download
+  events count from 0 at each `SESS_READ`.
 - `status`: section 4.
 - `crc16`: CRC-16/CCITT-FALSE over every byte from `len` up to the end of the
   payload:
@@ -44,9 +45,13 @@ Error handling:
 - A frame with a bad CRC or an impossible `len` is **dropped without a
   reply**, because its `seq` cannot be trusted. The host retries after a
   timeout (proposal: 1 s, 3 tries).
-- **Retries are safe**: the node remembers the last `(id, seq)` and its
-  response per transport. A repeated request is answered from that copy and
-  not executed again, so a retried Start does not open a second session.
+- **Retries are safe**: for commands that change state (Start, Start all,
+  Stop, Erase session, both Erase all commands, every Set, Reboot, Enter
+  DFU), the node remembers the last `(id, seq)` and its response, per
+  transport, for 5 s. A repeat within 5 s is answered from that copy and not
+  executed again, so a retried Start does not open a second session.
+  Read-only commands are always executed, so a new host run that restarts
+  its `seq` at 0 never gets a stale answer.
 
 ## 3. Transports
 
@@ -210,7 +215,8 @@ Possible errors: `RECORDING`, `EXISTS`, `FLASH_FULL`, `SENSOR_ERROR`, `BUSY`.
 - `start_at_us` = 0 means start now.
 - Otherwise the node starts when its synced clock reaches that time, so the 4
   nodes start on the same sample period. That needs a synced clock, else
-  `NOT_SYNCED`.
+  `NOT_SYNCED`. Until time sync exists (plan step 9) a synced node answers
+  `UNSUPPORTED` to a future start time.
 - The ZUBoard sends it to each node over its own connection, with the same
   ID and start time (**P-1**).
 
@@ -303,7 +309,8 @@ chunk and sends `BULK_END` with `reason` 1.
 - Possible error: `RECORDING`.
 
 **`ERASE_ALL_CONFIRM` (0x35)**: request u32 `nonce`, u32 `code` = 0x45524153
-(`ERAS` in ASCII).
+(its hex digits spell `ERAS` in ASCII; sent little-endian like every field,
+so the bytes on the wire are `53 41 52 45`).
 - The node erases only if `nonce` matches the last `PREPARE` and the code
   matches. Otherwise it returns `BAD_CONFIRM` and invalidates the nonce.
 - A single stray frame can never wipe the log: it takes two commands, a

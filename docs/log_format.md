@@ -70,7 +70,7 @@ One block holds 211.25 ms at 3200 Hz and 422.5 ms at 1600 Hz.
 | 30 | 2 | u16 | `lsb_per_g` | Scale: mg = raw × 1000 / `lsb_per_g` (1024 in full-resolution mode) |
 | 32 | 1 | u8 | `range` | ADXL313 range code: 0 = ±0.5 g, 1 = ±1 g, 2 = ±2 g, 3 = ±4 g |
 | 33 | 1 | u8 | `node_id` | Node identity at recording time, so a block names its node |
-| 34 | 2 | u16 | `sample_count` | 1–676. Less than 676 only in the last block of a session |
+| 34 | 2 | u16 | `sample_count` | 1–676. Less than 676 only in the last block of a session, or in the block written just before a gap |
 | 36 | 4 | u32 | `crc32` | Over header bytes 0–35, then the `sample_count` × 6 payload bytes |
 
 The CRC does not cover the unused payload of a partial block. The writer
@@ -189,7 +189,10 @@ wins. Old data is erased only after the new copy is complete.
      the minimum. Measure in step 6.
 3. A block is built completely in RAM, then programmed. Payload pages go
    first and the header page (magic and CRC) last, so a block cut by power
-   loss never looks valid.
+   loss never looks valid. A full block is programmed when the next sample
+   arrives (or at Stop), so the last block of a session always carries
+   `SESSION_END`. A gap (lost samples) ends the current block early, so
+   samples inside one block are always contiguous.
 4. **Start**:
    - Write the index record start part.
    - Then the blocks with `seq` 0, 1, …

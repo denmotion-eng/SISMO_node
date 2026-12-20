@@ -1,0 +1,79 @@
+/**
+ * @file    proto_defs.h
+ * @brief   Command IDs and status codes (docs/protocol.md 4 and 5).
+ */
+
+#ifndef PROTO_DEFS_H
+#define PROTO_DEFS_H
+
+#define PROTO_VERSION              (1U)
+
+/* ---- Command IDs ------------------------------------------------------- */
+
+#define PROTO_CMD_GET_VERSION       (0x10U)
+#define PROTO_CMD_GET_BATTERY       (0x11U)
+#define PROTO_CMD_GET_ENVIRONMENT   (0x12U)
+#define PROTO_CMD_SELF_TEST         (0x13U)
+
+#define PROTO_CMD_REC_START         (0x20U)
+#define PROTO_CMD_REC_START_ALL     (0x21U)
+#define PROTO_CMD_REC_STOP          (0x22U)
+#define PROTO_CMD_REC_STATUS        (0x23U)
+
+#define PROTO_CMD_SESS_LIST         (0x30U)
+#define PROTO_CMD_SESS_READ         (0x31U)
+#define PROTO_CMD_SESS_READ_ABORT   (0x32U)
+#define PROTO_CMD_SESS_ERASE        (0x33U)
+#define PROTO_CMD_ERASE_ALL_PREPARE (0x34U)
+#define PROTO_CMD_ERASE_ALL_CONFIRM (0x35U)
+
+#define PROTO_CMD_GET_RATE          (0x40U)
+#define PROTO_CMD_SET_RATE          (0x41U)
+#define PROTO_CMD_GET_RANGE         (0x42U)
+#define PROTO_CMD_SET_RANGE         (0x43U)
+#define PROTO_CMD_GET_PREVIEW       (0x44U)
+#define PROTO_CMD_SET_PREVIEW       (0x45U)
+#define PROTO_CMD_GET_IDENTITY      (0x46U)
+#define PROTO_CMD_SET_IDENTITY      (0x47U)
+
+#define PROTO_CMD_SYNC_BEACON       (0x50U)
+#define PROTO_CMD_GET_TIME          (0x51U)
+
+#define PROTO_CMD_REBOOT            (0x60U)
+#define PROTO_CMD_ENTER_DFU         (0x61U)
+
+#define PROTO_EVT_PREVIEW_FFT       (0xE0U)
+#define PROTO_EVT_PREVIEW_RAW       (0xE1U)
+#define PROTO_EVT_BULK_DATA         (0xE2U)
+#define PROTO_EVT_BULK_END          (0xE3U)
+
+/* ---- Status codes ------------------------------------------------------ */
+
+#define PROTO_ST_OK                 (0x00U)
+#define PROTO_ST_UNKNOWN_CMD        (0x01U)
+#define PROTO_ST_BAD_LENGTH         (0x02U)
+#define PROTO_ST_BAD_PARAM          (0x03U)
+#define PROTO_ST_RECORDING          (0x04U)
+#define PROTO_ST_NOT_RECORDING      (0x05U)
+#define PROTO_ST_NOT_FOUND          (0x06U)
+#define PROTO_ST_EXISTS             (0x07U)
+#define PROTO_ST_FLASH_FULL         (0x08U)
+#define PROTO_ST_FLASH_ERROR        (0x09U)
+#define PROTO_ST_SENSOR_ERROR       (0x0AU)
+#define PROTO_ST_UNSUPPORTED        (0x0BU)
+#define PROTO_ST_BAD_CONFIRM        (0x0CU)
+#define PROTO_ST_BUSY               (0x0DU)
+#define PROTO_ST_NOT_SYNCED         (0x0EU)
+#define PROTO_ST_INTERNAL           (0x0FU)
+
+/* ---- Constants --------------------------------------------------------- */
+
+/** ERASE_ALL_CONFIRM code (its hex digits spell "ERAS" in ASCII). */
+#define PROTO_ERASE_ALL_CODE        (0x45524153UL)
+
+/** BULK_END reasons. */
+#define PROTO_BULK_DONE             (0U)
+#define PROTO_BULK_ABORTED          (1U)
+#define PROTO_BULK_FLASH_ERROR      (2U)
+
+#endif /* PROTO_DEFS_H */
