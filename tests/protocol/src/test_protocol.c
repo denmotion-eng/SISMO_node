@@ -506,6 +506,12 @@ ZTEST(protocol, test_identity_and_preview)
     le_put_u16(&pv[2], 201U);
     zassert_equal(cmd(PROTO_CMD_SET_PREVIEW, pv, 7U), PROTO_ST_BAD_PARAM,
                   "band above 200 Hz");
+    le_put_u16(&pv[2], 150U);
+    le_put_u16(&pv[5], 150U);
+    zassert_equal(cmd(PROTO_CMD_SET_PREVIEW, pv, 7U), PROTO_ST_BAD_PARAM,
+                  "raw rate without a filter table");
+    le_put_u16(&pv[5], 400U);
+    zassert_equal(cmd(PROTO_CMD_SET_PREVIEW, pv, 7U), PROTO_ST_OK, "400 Hz");
 }
 
 /* ---- Sessions ---------------------------------------------------------- */

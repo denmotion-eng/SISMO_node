@@ -5,13 +5,13 @@
 
 #include <string.h>
 
+#include "dsp_defs.h"
 #include "proto_cmd.h"
 #include "sismo_le.h"
 
 #define PROTO_RATE_LOW_HZ        (1600U)
 #define PROTO_RATE_HIGH_HZ       (3200U)
 #define PROTO_FFT_MAX_HZ         (200U)
-#define PROTO_RAW_RATE_MAX_HZ    (400U)
 #define PROTO_NODE_ID_MAX        (254U)
 #define PROTO_DURATION_MAX_S     (7U * 24U * 3600U)
 #define PROTO_MS_PER_S           (1000U)
@@ -603,7 +603,7 @@ static uint8_t prv_set_preview(proto_ctx_t *ctx, const proto_frame_t *req)
     raw_rate = le_get_u16(&p[5]);
     if ((p[0] > 2U) || (p[1] > 7U) || ((p[0] != 0U) && (p[1] == 0U)) ||
         (fft_max == 0U) || (fft_max > PROTO_FFT_MAX_HZ) || (p[4] > 1U) ||
-        (raw_rate == 0U) || (raw_rate > PROTO_RAW_RATE_MAX_HZ))
+        !dsp_raw_rate_supported(raw_rate))
     {
         return PROTO_ST_BAD_PARAM;
     }

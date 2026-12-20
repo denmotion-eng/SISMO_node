@@ -8,6 +8,7 @@ target_include_directories(app PRIVATE
     src/common
     src/log
     src/protocol
+    src/dsp
 )
 
 target_sources(app PRIVATE
@@ -17,4 +18,7 @@ target_sources(app PRIVATE
     src/log/log_store.c
     src/protocol/proto_frame.c
     src/protocol/proto_cmd.c
+    src/dsp/dsp_fir_tables.c
+    src/dsp/dsp_decim.c
+    src/dsp/dsp_spectrum.c
 )

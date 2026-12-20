@@ -10,6 +10,7 @@ target_include_directories(app PRIVATE
     ${SISMO_ROOT}/src/common
     ${SISMO_ROOT}/src/log
     ${SISMO_ROOT}/src/protocol
+    ${SISMO_ROOT}/src/dsp
     ${SISMO_ROOT}/tests/common
 )
 
