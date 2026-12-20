@@ -2,7 +2,7 @@
 
 Handoff for Claude Code in VS Code. Read this file fully before writing any code.
 Living spec (French, source of truth for decisions): "Spec — Plateforme ZUBoard : Vibrations (Phase 1) et Sonar (Phase 2)", https://claude.ai/artifact/FpecySwMNStNasRP8cnCbr, section "Étape B — 4 capteurs sans fil".
-Review decisions D-1 to D-4 (cited below as D-1 … D-4): `docs/review_2026-12-20.md`. Decisions D-1 … D-6 inside `docs/log_format.md` are a separate list.
+Review decisions RD-1 to RD-4: `docs/review_2026-12-20.md`.
 
 Prepared 2026-12-14. The nRF5340 DK is ordered but may not have arrived yet: anything that can be built and tested on `native_sim` should be.
 
@@ -35,10 +35,10 @@ Environment: on the node, near the wheel, outside the car. Must operate down to 
 | Sampling | ADXL313 at 3200 Hz, 3 axes, 16-bit per axis = 19.2 KB/s. Rate configurable by command (at least 1600 and 3200 Hz), **only between sessions**. |
 | Range | Configurable ±0.5 / ±1 / ±2 / ±4 g. |
 | Recording | Every sample logged to flash. Target ~20 min per drive (~23 MB raw, ~25 MB with headers). |
-| Live preview | 2048-point real FFT per axis on the node (a new frame every 0.64 s at 3200 Hz). Send only the 0–200 Hz band as 16-bit or log-scaled magnitudes. Alternative mode: low-pass filtered, decimated raw samples (100, 200 or 400 Hz). **Always low-pass before decimating.** Filter coefficients from a small per-rate lookup table. The preview is for seeing a wheel peak while driving; analysis is done offline from the full-rate flash data (D-1). The receiver or SISMO_web turns the node's FFT frames into SISMO_web `spectrum` messages. |
+| Live preview | 2048-point real FFT per axis on the node (a new frame every 0.64 s at 3200 Hz). Send only the 0–200 Hz band as 16-bit or log-scaled magnitudes. Alternative mode: low-pass filtered, decimated raw samples (100, 200 or 400 Hz). **Always low-pass before decimating.** Filter coefficients from a small per-rate lookup table. The preview is for seeing a wheel peak while driving; analysis is done offline from the full-rate flash data (RD-1). The receiver or SISMO_web turns the node's FFT frames into SISMO_web `spectrum` messages. |
 | Radio | BLE peripheral, 2M PHY, max MTU and data length extension. Preview bandwidth ~2 KB/s per node. |
 | Download | Same command protocol over BLE and USB. USB = CDC-ACM serial port (nRF5340 native USB), **not** a mass-storage/FAT drive. |
-| Time sync | Each block header carries a synced timestamp. Method (D-4): the central sends `SYNC_BEACON` over GATT; the node filters them (keeps the least-delayed ones) and corrects its local clock. Target: about 1 ms between nodes (about 6° at 15 Hz). The diagnostic compares amplitude per wheel; phase between wheels is not required. Nodes are lined up by time, never by block count: each ADXL313 runs on its own oscillator, and the PC tool fits each node's real rate. The DPPI radio-beacon sync (a few µs) is not built; it stays an option if phase turns out to matter. |
+| Time sync | Each block header carries a synced timestamp. Method (RD-4): the central sends `SYNC_BEACON` over GATT; the node filters them (keeps the least-delayed ones) and corrects its local clock. Target: about 1 ms between nodes (about 6° at 15 Hz). The diagnostic compares amplitude per wheel; phase between wheels is not required. Nodes are lined up by time, never by block count: each ADXL313 runs on its own oscillator, and the PC tool fits each node's real rate. The DPPI radio-beacon sync (a few µs) is not built; it stays an option if phase turns out to matter. |
 | RAM budget | FFT working set ≤ ~100 KB (3 axes, double-buffered, float). |
 | Power | Target average ≤ 10 mA total while recording. |
 | Updates | MCUboot, DFU over BLE and USB (Zephyr MCUmgr). |
@@ -136,11 +136,11 @@ SISMO_node/
 2. **Design docs.** Write `docs/log_format.md` (exact header layout, sizes, samples per block, index layout) and `docs/protocol.md` (framing, command IDs, status codes, bulk transfer). Show them to Denis before implementing.
 3. **Log format + protocol parser, host-tested.** Implement both against an in-memory flash fake, with ztest coverage: append, power-loss recovery by header scan, CRC failures, erase-all confirmation, rate change refused while recording.
 4. **DSP chain, host-tested.** Low-pass + decimation and 2048-point FFT with 0–200 Hz band extraction. Test with synthetic sines (e.g. 15 Hz, a typical wheel frequency at 118 km/h, plus out-of-band noise) at 1600 and 3200 Hz.
-5. **ADXL313 on the DK.** Wire the EVAL-ADXL313-Z to the DK over SPI (document pins in `docs/wiring.md`), read the device and part IDs (check expected values against the datasheet), then FIFO streaming at 3200 Hz with an INT1 watermark interrupt. Capture the INT1 time in a hardware timer (GPIOTE → DPPI → TIMER) to timestamp the FIFO reads (D-4). Done when no samples are lost over 10 s and the real rate is measured and reported (the datasheet gives no rate tolerance). Then add the TMP1075 on the DK's Arduino I2C pins (devicetree overlay, document pins in `docs/wiring.md`): done when a one-shot reading matches room temperature within about 1 °C.
-6. **Logging to the DK's onboard QSPI flash** (MX25R64, 8 MB: 7.2 min at 3200 Hz). Full sessions, recovery after a reset mid-recording. Skip erasing blocks that already read blank, erase in 64 KB blocks where possible, erase ahead while idle, and measure erase times (D-2). Add the never-reused session ID counter to the index header and update `docs/log_format.md` 5.1 (D-3). Keep the flash backend swappable for the W25Q512JV (4-byte addressing) later.
-7. **USB CDC-ACM transport.** Commands and bulk session download from a small Python PC tool (`tools/sismo_dl.py`) that checks CRCs, fits each node's real sample rate from the block timestamps, gives each sample its own time, and exports CSV and the SISMO_web replay format (D-4).
+5. **ADXL313 on the DK.** Wire the EVAL-ADXL313-Z to the DK over SPI (document pins in `docs/wiring.md`), read the device and part IDs (check expected values against the datasheet), then FIFO streaming at 3200 Hz with an INT1 watermark interrupt. Capture the INT1 time in a hardware timer (GPIOTE → DPPI → TIMER) to timestamp the FIFO reads (RD-4). Done when no samples are lost over 10 s and the real rate is measured and reported (the datasheet gives no rate tolerance). Then add the TMP1075 on the DK's Arduino I2C pins (devicetree overlay, document pins in `docs/wiring.md`): done when a one-shot reading matches room temperature within about 1 °C.
+6. **Logging to the DK's onboard QSPI flash** (MX25R64, 8 MB: 7.2 min at 3200 Hz). Full sessions, recovery after a reset mid-recording. Skip erasing blocks that already read blank, erase in 64 KB blocks where possible, erase ahead while idle, and measure erase times (RD-2). Add the never-reused session ID counter to the index header and update `docs/log_format.md` 5.1 (RD-3). Keep the flash backend swappable for the W25Q512JV (4-byte addressing) later.
+7. **USB CDC-ACM transport.** Commands and bulk session download from a small Python PC tool (`tools/sismo_dl.py`) that checks CRCs, fits each node's real sample rate from the block timestamps, gives each sample its own time, and exports CSV and the SISMO_web replay format (RD-4).
 8. **BLE transport.** GATT service: command write, response notify, preview notify, bulk read; 2M PHY, large MTU. Test with nRF Connect for Mobile or a Python `bleak` script.
-9. **Time sync.** Filtered `SYNC_BEACON` over GATT (D-4), only after a central exists (XIAO nRF52840 receiver project). Measure the real GATT delay and decide the node's behaviour when beacons are missed. Until then, stub the timestamp source behind an interface so it can be swapped.
+9. **Time sync.** Filtered `SYNC_BEACON` over GATT (RD-4), only after a central exists (XIAO nRF52840 receiver project). Measure the real GATT delay and decide the node's behaviour when beacons are missed. Until then, stub the timestamp source behind an interface so it can be swapped.
 10. **MCUboot + DFU** over USB and BLE.
 
 ## 10. Rules for working on this repo
@@ -153,7 +153,7 @@ SISMO_node/
 ## 11. Open questions (do not decide alone)
 
 - Exact block header layout and protocol framing (step 2).
-- Node behaviour when sync beacons are missed (proposal: keep the last correction, clear `TIME_SYNCED` after a timeout); decide in step 9. The DPPI beacon sync is deferred (D-4).
+- Node behaviour when sync beacons are missed (proposal: keep the last correction, clear `TIME_SYNCED` after a timeout); decide in step 9. The DPPI beacon sync is deferred (RD-4).
 - Charger chip (affects battery commands and power management). Bench setup uses the Adafruit 4755 (BQ24074) breakout.
 - Whether to fit the optional humidity sensor (SHT40) for leak detection.
 - Final module (MDBT53-DB-40, BT40F or assembled board): affects the board overlay only.
