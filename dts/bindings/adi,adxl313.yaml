@@ -1,0 +1,21 @@
+# SISMO node: ADXL313 3-axis accelerometer on SPI.
+#
+# Zephyr (NCS v3.4.3) has no ADXL313 binding or driver. This binding only
+# describes the wiring; the device is driven by lib/adxl313 through its
+# Zephyr transport (step 5), not by a Zephyr sensor driver.
+
+description: |
+  Analog Devices ADXL313 accelerometer, 4-wire SPI (mode 3, at most
+  5 MHz), INT1 used as the FIFO watermark interrupt.
+
+compatible: "adi,adxl313"
+
+include: spi-device.yaml
+
+properties:
+  int1-gpios:
+    type: phandle-array
+    required: true
+    description: |
+      GPIO wired to the ADXL313 INT1 pin. Active high (INT_INVERT = 0,
+      the power-on default).

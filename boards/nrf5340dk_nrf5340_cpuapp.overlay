@@ -1,8 +1,49 @@
 /*
  * SISMO node: nRF5340 DK (app core) board overlay.
  *
- * All pins and buses are defined here, never in C code. The ADXL313
- * (SPI, INT1) and the log flash are added in later steps; see
- * docs/wiring.md. Switching to the final module means writing a new
- * overlay, not changing the sources.
+ * All pins and buses are defined here, never in C code; the wiring is
+ * documented in docs/wiring.md. Pins are given through the DK's Arduino
+ * header, so another board with an Arduino header needs no change here.
+ * Switching to the final module means writing a new overlay, not
+ * changing the sources.
+ *
+ * Log flash: the DK's onboard MX25R64 on QSPI (node mx25r64), already
+ * described by the board files; used from step 6.
  */
+
+#include <zephyr/dt-bindings/gpio/arduino-header-r3.h>
+
+/ {
+	aliases {
+		accel0 = &adxl313;
+		temp0 = &tmp1075;
+	};
+};
+
+/* ADXL313 on EVAL-ADXL313-Z: Arduino SPI (SPIM4), CS on D10 (board file). */
+&arduino_spi {
+	status = "okay";
+
+	adxl313: adxl313@0 {
+		compatible = "adi,adxl313";
+		reg = <0>;
+		/* Datasheet maximum 5 MHz; 4 MHz leaves margin for jumper wires. */
+		spi-max-frequency = <4000000>;
+		/* SPI mode 3: CPOL = 1, CPHA = 1. */
+		spi-cpol;
+		spi-cpha;
+		int1-gpios = <&arduino_header ARDUINO_HEADER_R3_D2 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+/* TMP1075 enclosure temperature: Arduino I2C (TWIM1), address 0x48. */
+&arduino_i2c {
+	status = "okay";
+
+	tmp1075: tmp1075@48 {
+		compatible = "ti,tmp1075";
+		reg = <0x48>;
+		/* Kept in shutdown; each reading triggers one conversion. */
+		shutdown-mode;
+	};
+};
