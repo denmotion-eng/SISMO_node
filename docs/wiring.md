@@ -1,6 +1,7 @@
 # Wiring — nRF5340 DK bench setup
 
-Status: proposal for step 5, 2026-12-20. Not yet tested on hardware.
+Status: ADXL313 wiring tested on the DK on 2026-12-21 (step 5). TMP1075 not
+wired yet.
 
 Everything connects to the DK's Arduino header. The devicetree overlay
 `boards/nrf5340dk_nrf5340_cpuapp.overlay` describes the same wiring; the
@@ -12,6 +13,8 @@ With the nRF power source switch **SW9 in its default "VDD" position**, the
 DK's VDD should be **3.0 V**. Nordic's DK guide implies this but does not
 state it for this switch position, so measure VDD to GND with a multimeter
 first.
+
+Measured on 2026-12-21: **3.0 V** on P1 (SW9 in "VDD").
 
 | Part | Allowed supply | At 3.0 V |
 | --- | --- | --- |
@@ -68,6 +71,10 @@ I2C at 100 kHz, address 0x48.
 | --- | --- | --- | --- |
 | Log flash (step 6) | MX25R64, 8 MB, on QSPI | P0.13–P0.18 | `mx25r64` |
 | Console and logs | J-Link virtual COM port | P0.19–P0.22 | `uart0` |
+
+- Console port: the J-Link shows two COM ports. The app core log is on the
+  one with USB interface **MI_02** (`USB\VID_1366&PID_1061&MI_02...`),
+  **COM5** on Denis's PC, at 115200 baud. The MI_00 port (COM6) stays silent.
 
 ## Sources
 
