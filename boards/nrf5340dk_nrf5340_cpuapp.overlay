@@ -18,6 +18,12 @@
 		accel0 = &adxl313;
 		temp0 = &tmp1075;
 	};
+
+	chosen {
+		/* INT1 edge timestamps: GPIOTE -> DPPI -> TIMER2 capture (RD-4).
+		 * Driven directly through nrfx; keep any Zephyr driver off it. */
+		sismo,ts-timer = &timer2;
+	};
 };
 
 /* ADXL313 on EVAL-ADXL313-Z: Arduino SPI (SPIM4), CS on D10 (board file). */

@@ -1,0 +1,345 @@
+/**
+ * @file    sampling.c
+ * @brief   ADXL313 FIFO streaming with INT1 watermark and hardware
+ *          timestamps (step 5).
+ *
+ * Flow:
+ *   INT1 rising edge -> DPPI latches the HFXO timer (ts_capture)
+ *                    -> GPIO ISR queues { edge time, system cycles }
+ *   sampling thread  -> reads INT_SOURCE (overrun), drains the FIFO
+ *
+ * The first edge after start-up is discarded: the FIFO may have filled
+ * or overrun before INT1 was enabled, so that edge is not a clean
+ * "watermark reached" edge. The second edge is the time reference.
+ */
+
+#include <errno.h>
+#include <string.h>
+
+#include <zephyr/devicetree.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/spi.h>
+#include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
+
+#include "adxl313.h"
+#include "adxl313_port_zephyr.h"
+#include "sampling.h"
+#include "ts_capture.h"
+
+LOG_MODULE_REGISTER(sampling, LOG_LEVEL_INF);
+
+#define ACCEL_NODE  DT_ALIAS(accel0)
+
+#if !DT_NODE_HAS_STATUS_OKAY(ACCEL_NODE)
+#error "Devicetree alias accel0 (ADXL313) is missing or disabled"
+#endif
+
+/* Absolute nRF pin number of INT1 (port * 32 + pin), from devicetree. */
+#define INT1_ABS_PIN                                                    \
+    ((DT_PROP(DT_GPIO_CTLR(ACCEL_NODE, int1_gpios), port) * 32U) +      \
+     DT_GPIO_PIN(ACCEL_NODE, int1_gpios))
+
+/* FIFO watermark: INT1 every 16 samples (5 ms at 3200 Hz). The other 16
+ * FIFO slots give 5 ms of margin for thread latency before an overrun. */
+#define SAMPLING_WATERMARK      (16U)
+
+#define SAMPLING_STACK_SIZE     (1536U)
+#define SAMPLING_PRIORITY       (K_PRIO_COOP(2))
+#define SAMPLING_QUEUE_DEPTH    (8U)
+
+/* If no edge arrives within this time, check INT1 by polling: a missed
+ * edge would otherwise stop the stream (INT1 stays high). */
+#define SAMPLING_EDGE_TIMEOUT_MS (50U)
+
+typedef struct
+{
+    uint32_t t_hf;  /**< HFXO timer at the edge (hardware capture) */
+    uint32_t t_lf;  /**< System clock cycles in the ISR (LFXO RTC)  */
+} edge_msg_t;
+
+static adxl313_port_zephyr_t s_port;
+static adxl313_t             s_dev;
+
+static const struct spi_dt_spec  s_spi =
+    SPI_DT_SPEC_GET(ACCEL_NODE,
+                    SPI_OP_MODE_MASTER | SPI_WORD_SET(8U) | SPI_TRANSFER_MSB);
+static const struct gpio_dt_spec s_int1 =
+    GPIO_DT_SPEC_GET(ACCEL_NODE, int1_gpios);
+
+K_MSGQ_DEFINE(s_edge_q, sizeof(edge_msg_t), SAMPLING_QUEUE_DEPTH, 4);
+K_THREAD_STACK_DEFINE(s_stack, SAMPLING_STACK_SIZE);
+static struct k_thread   s_thread;
+
+static struct k_spinlock s_stats_lock;
+static sampling_stats_t  s_stats;
+static uint32_t          s_queue_drops;  /* written in ISR only */
+
+static adxl313_raw_t     s_fifo_buf[ADXL313_FIFO_MAX_ENTRIES];
+
+/* ---- Private helpers --------------------------------------------------- */
+
+static void prv_int1_handler(void *user)
+{
+    edge_msg_t msg;
+
+    (void)user;
+
+    msg.t_hf = ts_capture_edge();
+    msg.t_lf = k_cycle_get_32();
+
+    if (k_msgq_put(&s_edge_q, &msg, K_NO_WAIT) != 0)
+    {
+        s_queue_drops++;
+    }
+}
+
+/* Drain the FIFO until INT1 is low. Returns samples read, or -1. */
+static int32_t prv_drain(uint8_t *max_entries, uint32_t *redrains)
+{
+    adxl313_status_t st;
+    uint8_t          entries = 0U;
+    size_t           n       = 0U;
+    uint32_t         total   = 0U;
+    uint32_t         pass    = 0U;
+
+    do
+    {
+        st = adxl313_fifo_entries(&s_dev, &entries);
+        if (st == ADXL313_OK)
+        {
+            if (entries > *max_entries)
+            {
+                *max_entries = entries;
+            }
+            st = adxl313_fifo_read(&s_dev, s_fifo_buf,
+                                   ADXL313_FIFO_MAX_ENTRIES, &n);
+        }
+        if (st != ADXL313_OK)
+        {
+            return -1;
+        }
+        total += (uint32_t)n;
+        if (pass > 0U)
+        {
+            (*redrains)++;
+        }
+        pass++;
+    } while ((adxl313_port_zephyr_int1_get(&s_port) == 1) && (pass < 4U));
+
+    if (n > 0U)
+    {
+        s_fifo_buf[0] = s_fifo_buf[n - 1U];  /* keep the newest sample */
+    }
+
+    return (int32_t)total;
+}
+
+static void prv_thread(void *p1, void *p2, void *p3)
+{
+    edge_msg_t   msg;
+    edge_msg_t   prev     = { 0U, 0U };
+    bool         primed   = false;
+    bool         have_ref = false;
+    uint64_t     span_hf  = 0U;
+    uint64_t     span_lf  = 0U;
+    uint8_t      src      = 0U;
+    uint8_t      max_ent  = 0U;
+    uint32_t     redrains = 0U;
+    int32_t      got;
+    bool         is_edge;
+    k_spinlock_key_t key;
+
+    (void)p1;
+    (void)p2;
+    (void)p3;
+
+    for (;;)
+    {
+        is_edge = (k_msgq_get(&s_edge_q, &msg,
+                              K_MSEC(SAMPLING_EDGE_TIMEOUT_MS)) == 0);
+        if (!is_edge && (adxl313_port_zephyr_int1_get(&s_port) != 1))
+        {
+            continue;  /* idle, nothing pending */
+        }
+
+        if (adxl313_int_source(&s_dev, &src) != ADXL313_OK)
+        {
+            key = k_spin_lock(&s_stats_lock);
+            s_stats.bus_errors++;
+            k_spin_unlock(&s_stats_lock, key);
+            continue;
+        }
+
+        got = prv_drain(&max_ent, &redrains);
+
+        key = k_spin_lock(&s_stats_lock);
+        if (got < 0)
+        {
+            s_stats.bus_errors++;
+        }
+        else if (!primed)
+        {
+            /* First edge: discard, start clean on the next one. */
+            primed = true;
+        }
+        else
+        {
+            if (is_edge)
+            {
+                if (have_ref)
+                {
+                    span_hf += (uint64_t)(uint32_t)(msg.t_hf - prev.t_hf);
+                    span_lf += (uint64_t)(uint32_t)(msg.t_lf - prev.t_lf);
+                    s_stats.rate_samples = s_stats.samples;
+                    s_stats.rate_span_us = span_hf;
+                    s_stats.rate_span_lf = span_lf;
+                }
+                else
+                {
+                    have_ref = true;
+                    max_ent  = 0U;  /* start-up fill does not count */
+                    redrains = 0U;
+                }
+                prev = msg;
+                s_stats.edges++;
+            }
+            else
+            {
+                /* INT1 high with no edge: a missed edge. */
+                s_stats.missed_edges++;
+            }
+
+            if (have_ref)
+            {
+                s_stats.samples += (uint64_t)(uint32_t)got;
+                if ((src & ADXL313_INT_OVERRUN) != 0U)
+                {
+                    s_stats.overruns++;
+                }
+                if (got > 0)
+                {
+                    s_stats.last = s_fifo_buf[0];
+                }
+            }
+        }
+        s_stats.max_entries = (uint32_t)max_ent;
+        s_stats.redrains   += redrains;
+        redrains            = 0U;
+        s_stats.queue_drops = s_queue_drops;
+        k_spin_unlock(&s_stats_lock, key);
+    }
+}
+
+/* ---- Public API -------------------------------------------------------- */
+
+int32_t sampling_start(adxl313_odr_t odr, adxl313_range_t range)
+{
+    adxl313_bus_t    bus;
+    adxl313_id_t     id;
+    adxl313_status_t st;
+    int32_t          rc;
+    uint8_t          int_en = ADXL313_INT_WATERMARK;
+    const adxl313_config_t cfg =
+    {
+        .odr         = odr,
+        .low_power   = false,
+        .range       = range,
+        .full_res    = true,
+        .i2c_disable = true,
+        .fifo        = { .mode = ADXL313_FIFO_STREAM,
+                         .watermark = SAMPLING_WATERMARK }
+    };
+
+    if ((odr != ADXL313_ODR_1600HZ) && (odr != ADXL313_ODR_3200HZ))
+    {
+        return -EINVAL;
+    }
+
+    rc = adxl313_port_zephyr_init(&s_port, &s_spi, &s_int1);
+    if (rc != 0)
+    {
+        LOG_ERR("port init failed (%d)", rc);
+        return rc;
+    }
+
+    adxl313_port_zephyr_get_bus(&s_port, &bus);
+    if (adxl313_attach(&s_dev, &bus) != ADXL313_OK)
+    {
+        return -EINVAL;
+    }
+
+    st = adxl313_read_id(&s_dev, &id);
+    if (st != ADXL313_OK)
+    {
+        LOG_ERR("ID read failed (%d)", (int)st);
+        return -EIO;
+    }
+    LOG_INF("ADXL313 DEVID_0 0x%02X (exp 0x%02X), DEVID_1 0x%02X "
+            "(exp 0x%02X), PARTID 0x%02X (exp 0x%02X), REVID 0x%02X",
+            id.devid_0, ADXL313_DEVID_0_VAL, id.devid_1, ADXL313_DEVID_1_VAL,
+            id.part_id, ADXL313_PART_ID_VAL, id.rev_id);
+
+    st = adxl313_init(&s_dev, &cfg);
+    if (st != ADXL313_OK)
+    {
+        LOG_ERR("ADXL313 init failed (%d)", (int)st);
+        return -EIO;
+    }
+
+    k_thread_create(&s_thread, s_stack, K_THREAD_STACK_SIZEOF(s_stack),
+                    prv_thread, NULL, NULL, NULL, SAMPLING_PRIORITY, 0,
+                    K_NO_WAIT);
+    (void)k_thread_name_set(&s_thread, "sampling");
+
+    /* Edge interrupt first: it allocates the GPIOTE IN channel that the
+     * hardware timestamp connects to. */
+    rc = adxl313_port_zephyr_int1_enable(&s_port, prv_int1_handler, NULL);
+    if (rc == 0)
+    {
+        rc = ts_capture_init(s_int1.port, (uint32_t)INT1_ABS_PIN);
+        if (rc != 0)
+        {
+            LOG_ERR("timestamp init failed (%d)", rc);
+        }
+    }
+    else
+    {
+        LOG_ERR("INT1 enable failed (%d)", rc);
+    }
+
+    /* Watermark on INT1 (INT_MAP = 0 after init): streaming starts. */
+    if ((rc == 0) &&
+        (adxl313_reg_write(&s_dev, ADXL313_REG_INT_ENABLE, &int_en, 1U) !=
+         ADXL313_OK))
+    {
+        rc = -EIO;
+    }
+
+    if (rc == 0)
+    {
+        LOG_INF("streaming: %s Hz, range code %u, watermark %u, SPI %u Hz",
+                (odr == ADXL313_ODR_3200HZ) ? "3200" : "1600",
+                (unsigned int)range, SAMPLING_WATERMARK,
+                (unsigned int)s_spi.config.frequency);
+    }
+
+    return rc;
+}
+
+void sampling_stats_get(sampling_stats_t *stats)
+{
+    k_spinlock_key_t key;
+
+    if (stats != NULL)
+    {
+        key    = k_spin_lock(&s_stats_lock);
+        *stats = s_stats;
+        k_spin_unlock(&s_stats_lock, key);
+    }
+}
+
+int32_t sampling_raw_to_mg(const adxl313_raw_t *raw, adxl313_mg_t *mg)
+{
+    return (adxl313_raw_to_mg(&s_dev, raw, mg) == ADXL313_OK) ? 0 : -EINVAL;
+}
