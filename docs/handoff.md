@@ -22,7 +22,7 @@ This repo is the **node firmware only**. The receiver (Seeed XIAO nRF52840 on th
 | Log flash (target) | Winbond W25Q512JV, 512 Mbit / 64 MB | SPI NOR, **4-byte addressing** required. 4 KB erase sectors. |
 | Receiver | Seeed XIAO nRF52840 (DigiKey 1597-102010448-ND) on the ZUBoard over USB-C (BLE central) | Out of scope here. Replaces the out-of-stock Nordic nRF52840 Dongle. Zephyr board `xiao_ble`; no onboard debugger (UF2 bootloader, or SWD through the DK's Debug out header). |
 | Power (later) | Single-cell protected LiPo, 200–500 mAh | Charger not chosen yet (nPM1100 / nPM1300 / BQ25180 / BQ24074 / MCP73833). Battery level command must exist; return "unsupported" until a gauge exists. |
-| Temperature sensor | TI TMP1075DR (SOIC-8) on I2C, on a breakout | 3.3 V rail only. A0/A1/A2 to GND (address 0x48), 4.7–5 kΩ pull-ups on SDA/SCL, 0.01–0.1 µF bypass. ALERT unused for now. LM75-compatible: check which Zephyr driver accepts it. Datasheet: https://www.ti.com/lit/ds/symlink/tmp1075.pdf |
+| Temperature sensor | TI TMP1075DGKR (VSSOP-8, 0.65 mm pitch) on I2C, on an adapter board | 3.3 V rail only. A0/A1/A2 to GND (address 0x48), 4.7–5 kΩ pull-ups on SDA/SCL, 0.01–0.1 µF bypass. ALERT unused for now. Zephyr driver: `ti,tmp1075` (NCS v3.4.3), used with `shutdown-mode` for one-shot readings. Datasheet: https://www.ti.com/lit/ds/symlink/tmp1075.pdf |
 | Humidity sensor (optional, later) | e.g. Sensirion SHT40 with PTFE membrane, same I2C bus (address 0x44) | For enclosure leak detection. Not fitted yet: code must work without it and report "not present". |
 | Final module (later) | Raytac MDBT53-DB-40, Fanstel BT40F, or factory-assembled board | Keep board-specific code in devicetree overlays so changing module is an overlay change. |
 
