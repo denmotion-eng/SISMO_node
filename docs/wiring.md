@@ -1,7 +1,7 @@
 # Wiring — nRF5340 DK bench setup
 
-Status: ADXL313 wiring tested on the DK on 2026-12-21 (step 5). TMP1075 not
-wired yet.
+Status: tested on the DK (step 5): ADXL313 on 2026-12-21, TMP1075 on
+2026-12-22.
 
 Everything connects to the DK's Arduino header. The devicetree overlay
 `boards/nrf5340dk_nrf5340_cpuapp.overlay` describes the same wiring; the
@@ -64,6 +64,9 @@ I2C at 100 kHz, address 0x48.
 - 0.1 µF capacitor next to the TMP1075's VCC pin.
 - The sensor stays in shutdown; each reading triggers one conversion
   (`shutdown-mode` in the overlay).
+- Tested 2026-12-22 with 4.7 kΩ pull-ups on SDA and SCL (the firmware does
+  not enable the nRF internal pull-ups): 22.4 °C against 22.2 °C on a room
+  thermometer. One reading takes about 29 ms.
 
 ## Already on the DK
 
