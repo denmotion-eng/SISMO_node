@@ -1,14 +1,18 @@
 /**
  * @file    proto_service.c
- * @brief   Firmware side of the command protocol (step 7).
+ * @brief   Firmware side of the command protocol (steps 7 and 8).
  *
  * One thread runs everything protocol related, so proto_cmd needs no
  * locking of its own:
  * - bytes from the USB CDC-ACM transport are COBS-decoded into frames and
  *   handled by proto_handle();
+ * - BLE requests (one frame per GATT write) are handled the same way and
+ *   answered on the Response characteristic;
  * - proto_tick() runs every 100 ms (duration-limited sessions);
- * - a bulk download is pumped with proto_bulk_next() while the transmit
- *   buffer has room for a whole encoded frame.
+ * - a bulk download is pumped with proto_bulk_next() while the transport
+ *   has room (USB: a whole encoded frame; BLE: a notification slot);
+ * - the live preview follows the configuration, and runs only while a
+ *   central listens to Preview and no download runs (P-4).
  *
  * Every call into proto_cmd holds the recorder lock: the log store is
  * shared with the recorder's flash thread. A session started by command
@@ -34,6 +38,8 @@
 #include <app_version.h>
 
 
+#include "ble_transport.h"
+#include "preview.h"
 #include "proto_frame.h"
 #include "proto_service.h"
 #include "recorder.h"
@@ -78,6 +84,8 @@ static uint8_t           s_rx_enc[PS_RX_FRAME_MAX];
 static uint8_t           s_rx_frame[PS_RX_FRAME_MAX];
 static uint8_t           s_rsp[PS_USB_MAX_FRAME];
 static uint8_t           s_enc[PS_ENC_MAX];
+static uint8_t           s_ble_rx[BLE_RX_FRAME_MAX];
+static bool              s_ble_ok;
 
 static struct k_work_delayable s_reboot_work;
 
@@ -341,32 +349,142 @@ static void prv_poll_usb(void)
     } while (n > 0U);
 }
 
-/* Send the next bulk event if there is room. Returns true while a USB
+/* BLE frame size for this connection, at most the response buffer. */
+static size_t prv_ble_max_frame(void)
+{
+    size_t mf = ble_transport_max_frame();
+
+    return (mf > sizeof(s_rsp)) ? sizeof(s_rsp) : mf;
+}
+
+static void prv_poll_ble(void)
+{
+    size_t n;
+    size_t mf;
+    size_t rsp_len = 0U;
+    bool   send;
+    int32_t rc;
+
+    if (!s_ble_ok)
+    {
+        return;
+    }
+    while ((n = ble_transport_read(s_ble_rx, sizeof(s_ble_rx))) > 0U)
+    {
+        mf = prv_ble_max_frame();
+        if (mf == 0U)
+        {
+            continue;   /* disconnected since the write */
+        }
+        (void)recorder_lock();
+        send = proto_handle(&s_ctx, PROTO_TRANSPORT_BLE, mf, s_ble_rx, n,
+                            s_rsp, sizeof(s_rsp), &rsp_len);
+        recorder_unlock();
+        if (send)
+        {
+            rc = ble_transport_send(BLE_CH_RESPONSE, s_rsp, rsp_len,
+                                    K_MSEC(PS_TX_TIMEOUT_MS));
+            if (rc != 0)
+            {
+                LOG_DBG("BLE response dropped (%d)", rc);
+            }
+        }
+    }
+}
+
+/* Send the next bulk event if there is room. Returns true while a
  * download is running. */
 static bool prv_pump_bulk(void)
 {
     size_t len = 0U;
     bool   send;
+    uint8_t tr = s_ctx.bulk.transport;
 
-    if (!s_ctx.bulk.active || (s_ctx.bulk.transport != PROTO_TRANSPORT_USB))
+    if (!s_ctx.bulk.active)
     {
         return false;
     }
-    if (usb_transport_tx_space() < PS_ENC_MAX)
+    if (tr == PROTO_TRANSPORT_USB)
     {
-        usb_transport_wait_tx(K_MSEC(10));
+        if (usb_transport_tx_space() < PS_ENC_MAX)
+        {
+            usb_transport_wait_tx(K_MSEC(10));
+            return true;
+        }
+    }
+    else if (!ble_transport_tx_ready(BLE_CH_BULK))
+    {
+        /* Full, not subscribed or disconnected: if it lasts, proto_tick
+         * cancels the download (PROTO_BULK_STALL_MS). */
+        ble_transport_wait_tx(K_MSEC(10));
         return true;
+    }
+    else
+    {
+        /* room for one notification */
     }
 
     (void)recorder_lock();
-    send = proto_bulk_next(&s_ctx, PROTO_TRANSPORT_USB, s_rsp, sizeof(s_rsp),
-                           &len);
+    send = proto_bulk_next(&s_ctx, tr, s_rsp, sizeof(s_rsp), &len);
     recorder_unlock();
     if (send)
     {
-        prv_send_usb(s_rsp, len);
+        if (tr == PROTO_TRANSPORT_USB)
+        {
+            prv_send_usb(s_rsp, len);
+        }
+        else
+        {
+            (void)ble_transport_send(BLE_CH_BULK, s_rsp, len,
+                                     K_MSEC(PS_TX_TIMEOUT_MS));
+        }
     }
     return s_ctx.bulk.active;
+}
+
+/* Things that follow the protocol state: the preview settings and on/off
+ * (P-4: paused while any download runs), the advertised name. */
+static void prv_follow_state(void)
+{
+    static bool     s_was_bulk;
+    static uint32_t s_bulk_ms;
+    pv_config_t     pv;
+
+    if (s_ctx.bulk.active != s_was_bulk)
+    {
+        s_was_bulk = s_ctx.bulk.active;
+        if (s_was_bulk)
+        {
+            s_bulk_ms = k_uptime_get_32();
+            LOG_INF("download over %s: %u blocks",
+                    (s_ctx.bulk.transport == PROTO_TRANSPORT_USB) ? "USB" :
+                                                                   "BLE",
+                    (unsigned int)(s_ctx.bulk.end_block -
+                                   s_ctx.bulk.next_block));
+        }
+        else
+        {
+            LOG_INF("download ended: %u blocks in %u ms",
+                    (unsigned int)s_ctx.bulk.sent,
+                    (unsigned int)(k_uptime_get_32() - s_bulk_ms));
+        }
+    }
+
+    pv.mode        = s_ctx.cfg.preview_mode;
+    pv.axes        = s_ctx.cfg.preview_axes;
+    pv.fft_max_hz  = s_ctx.cfg.fft_max_hz;
+    pv.fft_scale   = s_ctx.cfg.fft_scale;
+    pv.raw_rate_hz = s_ctx.cfg.raw_rate_hz;
+    preview_set_config(&pv);
+    preview_set_active(s_ble_ok && (pv.mode != PV_MODE_OFF) &&
+                       !s_ctx.bulk.active &&
+                       ble_transport_subscribed(BLE_CH_PREVIEW));
+    if (s_ble_ok)
+    {
+        ble_transport_set_node_id(s_ctx.cfg.node_id);
+        ble_transport_set_fast(s_ctx.bulk.active &&
+                               (s_ctx.bulk.transport == PROTO_TRANSPORT_BLE));
+    }
 }
 
 static void prv_thread(void *p1, void *p2, void *p3)
@@ -384,6 +502,7 @@ static void prv_thread(void *p1, void *p2, void *p3)
     {
         (void)k_sem_take(&s_rx_sem, bulk ? K_NO_WAIT : K_MSEC(PS_TICK_MS));
         prv_poll_usb();
+        prv_poll_ble();
 
         now = k_uptime_get_32();
         if ((now - last_tick) >= PS_TICK_MS)
@@ -401,6 +520,7 @@ static void prv_thread(void *p1, void *p2, void *p3)
         }
 
         bulk = prv_pump_bulk();
+        prv_follow_state();
     }
 }
 
@@ -486,6 +606,12 @@ int32_t proto_service_start(void)
     if (rc != 0)
     {
         return rc;
+    }
+    /* BLE failing leaves USB working. */
+    s_ble_ok = (ble_transport_init(&s_rx_sem, s_cfg_loaded.node_id) == 0);
+    if (!s_ble_ok)
+    {
+        LOG_ERR("BLE transport not available");
     }
 
     k_thread_create(&s_thread, s_stack, K_THREAD_STACK_SIZEOF(s_stack),

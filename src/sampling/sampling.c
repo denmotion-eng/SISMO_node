@@ -82,6 +82,7 @@ static uint32_t          s_queue_drops;  /* written in ISR only */
 static adxl313_raw_t     s_fifo_buf[ADXL313_FIFO_MAX_ENTRIES];
 static adxl313_raw_t     s_last;
 static sampling_sink_t   s_sink;
+static sampling_sink_t   s_tap;      /* live preview (step 8) */
 static uint16_t          s_rate_hz = 3200U;
 static uint8_t           s_range;
 static uint32_t          s_timer0;  /* timer value at the time reference */
@@ -143,6 +144,7 @@ static void prv_emit(const adxl313_raw_t *buf, uint32_t n, int64_t *t_ns,
 {
     sampling_chunk_t chunk;
     sampling_sink_t  sink = s_sink;
+    sampling_sink_t  tap  = s_tap;
     uint32_t         done = 0U;
     uint32_t         m;
 
@@ -153,7 +155,7 @@ static void prv_emit(const adxl313_raw_t *buf, uint32_t n, int64_t *t_ns,
         {
             m = SAMPLING_CHUNK_MAX;
         }
-        if (sink != NULL)
+        if ((sink != NULL) || (tap != NULL))
         {
             chunk.t_first_us  = timebase_from_local(*t_ns / SAMPLING_NS_PER_US,
                                                     &chunk.synced);
@@ -161,7 +163,14 @@ static void prv_emit(const adxl313_raw_t *buf, uint32_t n, int64_t *t_ns,
             chunk.period_ns   = (uint32_t)period_ns;
             chunk.n           = (uint16_t)m;
             (void)memcpy(chunk.s, &buf[done], (size_t)m * sizeof(buf[0]));
-            sink(&chunk);
+            if (sink != NULL)
+            {
+                sink(&chunk);
+            }
+            if (tap != NULL)
+            {
+                tap(&chunk);
+            }
         }
         *lost  = 0U;
         *t_ns += (int64_t)m * period_ns;
@@ -636,6 +645,11 @@ int32_t sampling_raw_to_mg(const adxl313_raw_t *raw, adxl313_mg_t *mg)
 void sampling_set_sink(sampling_sink_t sink)
 {
     s_sink = sink;
+}
+
+void sampling_set_tap(sampling_sink_t tap)
+{
+    s_tap = tap;
 }
 
 uint16_t sampling_rate_hz(void)

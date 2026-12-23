@@ -98,6 +98,13 @@ typedef void (*sampling_sink_t)(const sampling_chunk_t *chunk);
 /** Set the sink (NULL: samples are counted, not passed on). */
 void sampling_set_sink(sampling_sink_t sink);
 
+/**
+ * Set a second receiver of every chunk, called after the sink in the same
+ * thread, with the same rule: it must not block. The live preview uses it
+ * (plan step 8). NULL: none.
+ */
+void sampling_set_tap(sampling_sink_t tap);
+
 /** Running configuration: nominal rate (Hz), range code, scale. */
 uint16_t sampling_rate_hz(void);
 uint8_t  sampling_range(void);

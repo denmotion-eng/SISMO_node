@@ -54,7 +54,7 @@ nrfutil sdk-manager toolchain launch --ncs-version v3.4.3 --install-dir ~/ncs --
     -O ~/sismo-twister-out --inline-logs
 ```
 
-## PC tool (USB)
+## PC tool (USB or BLE)
 
 `tools/sismo_dl.py` sends commands and downloads sessions over the node's
 USB serial port (protocol in [docs/protocol.md](docs/protocol.md)). On the
@@ -93,6 +93,23 @@ Tool tests (no node needed):
 uv run --with pytest --with numpy --with pyserial pytest tools -q
 ```
 
+Over BLE (step 8), add `--ble`: the tool finds the first node advertising
+the SISMO service (or `--ble-name SISMO-1`). Every command and `download`
+work the same way; the live preview is BLE only:
+
+```powershell
+uv run tools/sismo_dl.py --ble info
+uv run tools/sismo_dl.py --ble download 6
+uv run tools/sismo_dl.py --ble preview --mode fft --seconds 20     # peak per axis
+uv run tools/sismo_dl.py --ble preview --mode raw --raw-rate 200 --out pv.jsonl
+```
+
+`preview --mode ...` also saves the mode on the node. A phone should work
+too (not tried yet):
+nRF Connect for Mobile shows the service (UUIDs in
+[docs/protocol.md](docs/protocol.md) 3.2); write a request frame to Command
+and enable notifications on Response.
+
 USB class check on the DK (whole-flash read, abort, port closed
 mid-download, command bursts, zero-length packets). Run it after any change
 in `src/transport/usb/` and after an SDK upgrade, when the copied CDC ACM
@@ -106,6 +123,7 @@ uv run tools/usb_class_check.py --shell COM5
 
 ```
 CMakeLists.txt  prj.conf  sysbuild.conf  Kconfig  VERSION
+sysbuild/       network-core (ipc_radio) Kconfig additions for BLE
 boards/         devicetree overlays (all pins live here)
 lib/adxl313/    existing ADXL313 driver (Zephyr transport added in step 5)
 src/            application sources

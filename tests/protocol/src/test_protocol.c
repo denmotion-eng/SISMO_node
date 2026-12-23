@@ -704,6 +704,7 @@ ZTEST(protocol, test_bulk_download_usb_and_ble)
 
     download(PROTO_TRANSPORT_USB, USB_MAX, 9U, 3U);  /* 1 event per block */
     download(PROTO_TRANSPORT_BLE, BLE_MAX, 9U, 3U);  /* 18 per block */
+    download(PROTO_TRANSPORT_BLE, 495U, 9U, 3U);     /* MTU 498: 9 per block */
 }
 
 ZTEST(protocol, test_bulk_abort_and_busy)

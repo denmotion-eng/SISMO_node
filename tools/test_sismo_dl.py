@@ -157,3 +157,91 @@ def test_resample_filter_response(hz):
 
     assert all(abs(gain_db(f)) < 0.01 for f in np.linspace(0, 0.4 * hz, 50))
     assert max(gain_db(f) for f in np.linspace(0.5 * hz, fs / 2, 2000)) < -78
+
+
+# ---- BLE: chunked bulk download and preview events (step 8) -------------
+
+
+def node_frame(cmd_id, seq, payload, status=0):
+    """A node -> host frame (response or event)."""
+    body = struct.pack("<HBBB", 7 + len(payload), cmd_id, seq, status) + payload
+    return body + struct.pack("<H", s.crc16(body))
+
+
+class FakeLink(s.Link):
+    """Answers SESS_READ, then plays back a list of event frames."""
+
+    def __init__(self, events, chunk_len):
+        super().__init__(timeout=0.2, retries=1)
+        self.events = events
+        self.chunk_len = chunk_len
+        self.pending = []
+
+    def _write(self, frame):
+        cmd_id, seq = frame[2], frame[3]
+        assert cmd_id == s.CMD["SESS_READ"]
+        n_blocks = len({struct.unpack_from("<I", e, 5)[0]
+                        for e in self.events if e[2] == s.EVT_BULK_DATA})
+        self.pending = [node_frame(cmd_id, seq, struct.pack(
+            "<IH", n_blocks, self.chunk_len))] + self.events
+
+    def frames(self, timeout):
+        while self.pending:
+            yield s.parse_frame(self.pending.pop(0))
+
+
+def test_ble_chunks_reassembled():
+    """BULK_DATA chunks of 482 bytes (ATT MTU 498) rebuild whole blocks."""
+    rng = random.Random(3)
+    blocks = {100 + i: bytes(rng.randrange(256) for _ in range(s.BLOCK_SIZE))
+              for i in range(3)}
+    chunk = 495 - 7 - 6
+    events = []
+    seq = 0
+    for blk, data in blocks.items():
+        for off in range(0, s.BLOCK_SIZE, chunk):
+            events.append(node_frame(s.EVT_BULK_DATA, seq & 0xFF, struct.pack(
+                "<IH", blk, off) + data[off:off + chunk]))
+            seq += 1
+    events.append(node_frame(s.EVT_BULK_END, seq & 0xFF,
+                             struct.pack("<IB", 3, 0)))
+    assert len(events) == 3 * 9 + 1
+    got = {}
+    n, reason, _ = s.read_blocks(FakeLink(events, chunk), 1, 100, 0, 3, got)
+    assert (n, reason) == (3, "done")
+    assert got == blocks
+
+
+def preview_header(frame, t_us, rate_hz, rate_mhz, axis):
+    return struct.pack("<IqHIB", frame, t_us, rate_hz, rate_mhz, axis)
+
+
+def test_decode_preview_fft_linear_and_log():
+    lin = node_frame(s.EVT_PREVIEW_FFT, 5, preview_header(
+        12, 3_000_000, 3200, 3296196, 1) + struct.pack(
+        "<HHHB", 2048, 105, 3, 0) + struct.pack("<3H", 0, 1000, 25))
+    ev = s.decode_preview(s.parse_frame(lin))
+    assert (ev.kind, ev.seq, ev.frame, ev.axis) == ("fft", 5, 12, 1)
+    assert ev.rate == pytest.approx(3296.196)
+    assert ev.mag_mg.tolist() == [0.0, 100.0, 2.5]           # 0.1 mg units
+    assert ev.bin_hz(ev.first_bin + 1) == pytest.approx(
+        106 * 3296.196 / 2048)
+
+    log = node_frame(s.EVT_PREVIEW_FFT, 6, preview_header(
+        12, 3_000_000, 3200, 0, 2) + struct.pack(
+        "<HHHB", 2048, 0, 3, 1) + bytes([0, 40, 172]))
+    ev = s.decode_preview(s.parse_frame(log))
+    assert ev.rate == 3200.0                                  # not measured
+    assert ev.mag_mg[0] == 0.0
+    assert ev.mag_mg[1] == pytest.approx(0.1)                 # 0.01 mg x 10
+    assert ev.mag_mg[2] == pytest.approx(200.0, rel=0.03)     # 0.5 dB steps
+
+
+def test_decode_preview_raw():
+    smp = np.array([[1, -2, 1024], [3, -4, 1000]], dtype="<i2")
+    raw = node_frame(s.EVT_PREVIEW_RAW, 0, preview_header(
+        3, -105_000, 3200, 3296196, 3) + struct.pack("<HH", 1024, 2)
+        + smp.tobytes())
+    ev = s.decode_preview(s.parse_frame(raw))
+    assert (ev.kind, ev.lsb_per_g, ev.t_us) == ("raw", 1024, -105_000)
+    assert ev.samples.tolist() == smp.tolist()

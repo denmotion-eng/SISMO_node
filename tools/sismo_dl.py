@@ -1,8 +1,9 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["pyserial>=3.5", "numpy>=1.26"]
+# dependencies = ["pyserial>=3.5", "numpy>=1.26", "bleak>=0.22"]
 # ///
-"""SISMO node PC tool (plan step 7): commands and session download over USB.
+"""SISMO node PC tool (plan steps 7 and 8): commands, session download and
+live preview, over USB or BLE.
 
 Usage (uv installs the dependencies on first run):
 
@@ -12,9 +13,12 @@ Usage (uv installs the dependencies on first run):
     uv run tools/sismo_dl.py stop
     uv run tools/sismo_dl.py download SESSION_ID [--out DIR] [--resample HZ]
     uv run tools/sismo_dl.py export FILE.bin [--out DIR] [--resample HZ]
+    uv run tools/sismo_dl.py --ble preview [--mode fft|raw] [--seconds S]
+    uv run tools/sismo_dl.py --ble [--ble-name SISMO-1] list   (any command)
     uv run tools/sismo_dl.py --help
 
-Protocol: docs/protocol.md (frames, COBS over USB). Log blocks:
+Protocol: docs/protocol.md (frames, COBS over USB, one frame per GATT
+write or notification over BLE). Log blocks:
 docs/log_format.md. Sample times follow the RD-4 amendment
 (docs/review_2026-12-20.md): every sample is timed by linear interpolation
 between block timestamps (each block's t0 is a hardware capture); one
@@ -50,6 +54,8 @@ CMD = {
 }
 EVT_BULK_DATA = 0xE2
 EVT_BULK_END = 0xE3
+EVT_PREVIEW_FFT = 0xE0
+EVT_PREVIEW_RAW = 0xE1
 
 STATUS = {
     0x00: "OK", 0x01: "UNKNOWN_CMD", 0x02: "BAD_LENGTH", 0x03: "BAD_PARAM",
@@ -188,24 +194,74 @@ def find_port() -> str:
     return found[0].device
 
 
-class Node:
-    """Request/response over the node's USB serial port (COBS frames)."""
+class Link:
+    """Request/response on top of a transport (USB or BLE).
+
+    A transport gives frames(timeout), a generator of node frames that ends
+    after timeout seconds with nothing received, and _write(frame)."""
+
+    port = ""
+    max_frame = 0
+
+    def __init__(self, timeout: float, retries: int):
+        self.timeout = timeout
+        self.retries = retries
+        self.seq = int(time.time()) & 0xFF
+        self.bad_frames = 0
+
+    def frames(self, timeout: float):
+        raise NotImplementedError
+
+    def _write(self, frame: bytes) -> None:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+    def request(self, name: str, payload: bytes = b"",
+                ok_only: bool = True) -> Frame:
+        """Send a request and wait for its response, with retries.
+
+        State-changing commands are safe to retry (the node answers a
+        repeat from its cache, protocol.md 2)."""
+        cmd_id = CMD[name]
+        self.seq = (self.seq + 1) & 0xFF
+        frame = build_request(cmd_id, self.seq, payload)
+        for _ in range(self.retries):
+            self._write(frame)
+            for rsp in self.frames(self.timeout):
+                if rsp.id == cmd_id and rsp.seq == self.seq:
+                    if ok_only and rsp.status != 0:
+                        raise ProtocolError(
+                            f"{name}: {STATUS.get(rsp.status, rsp.status)}")
+                    return rsp
+                # Anything else (old events, stale answers) is skipped.
+        raise ProtocolError(f"{name}: no answer after {self.retries} tries")
+
+    def send_only(self, name: str, payload: bytes = b"") -> None:
+        """Send a request that has no response (SYNC_BEACON)."""
+        self.seq = (self.seq + 1) & 0xFF
+        self._write(build_request(CMD[name], self.seq, payload))
+
+
+class Node(Link):
+    """The node's USB serial port: COBS frames with 0x00 delimiters."""
 
     def __init__(self, port: str | None, timeout: float = 4.0,
                  retries: int = 3):
         import serial
 
+        super().__init__(timeout, retries)
         self.port = port or find_port()
         self.ser = serial.Serial(self.port, 115200, timeout=0.05)
         self.ser.reset_input_buffer()
-        self.timeout = timeout
-        self.retries = retries
-        self.seq = int(time.time()) & 0xFF
         self.buf = bytearray()
-        self.bad_frames = 0
 
     def close(self) -> None:
         self.ser.close()
+
+    def _write(self, frame: bytes) -> None:
+        self.ser.write(b"\x00" + cobs_encode(frame) + b"\x00")
 
     def frames(self, timeout: float):
         """Yield node frames until timeout passes with nothing received."""
@@ -229,32 +285,91 @@ class Node:
             if data:
                 self.buf += data
 
-    def request(self, name: str, payload: bytes = b"",
-                ok_only: bool = True) -> Frame:
-        """Send a request and wait for its response, with retries.
 
-        State-changing commands are safe to retry (the node answers a
-        repeat from its cache, protocol.md 2)."""
-        cmd_id = CMD[name]
-        self.seq = (self.seq + 1) & 0xFF
-        frame = build_request(cmd_id, self.seq, payload)
-        wire = b"\x00" + cobs_encode(frame) + b"\x00"
-        for _ in range(self.retries):
-            self.ser.write(wire)
-            for rsp in self.frames(self.timeout):
-                if rsp.id == cmd_id and rsp.seq == self.seq:
-                    if ok_only and rsp.status != 0:
-                        raise ProtocolError(
-                            f"{name}: {STATUS.get(rsp.status, rsp.status)}")
-                    return rsp
-                # Anything else (old events, stale answers) is skipped.
-        raise ProtocolError(f"{name}: no answer after {self.retries} tries")
+# ---- BLE link (docs/protocol.md 3.2) ------------------------------------
 
-    def send_only(self, name: str, payload: bytes = b"") -> None:
-        """Send a request that has no response (SYNC_BEACON)."""
-        self.seq = (self.seq + 1) & 0xFF
-        frame = build_request(CMD[name], self.seq, payload)
-        self.ser.write(b"\x00" + cobs_encode(frame) + b"\x00")
+BLE_SERVICE = "60160001-02fa-4f83-9fde-2e1481c4853a"
+BLE_COMMAND = "60160002-02fa-4f83-9fde-2e1481c4853a"
+BLE_RESPONSE = "60160003-02fa-4f83-9fde-2e1481c4853a"
+BLE_PREVIEW = "60160004-02fa-4f83-9fde-2e1481c4853a"
+BLE_BULK = "60160005-02fa-4f83-9fde-2e1481c4853a"
+
+
+class BleNode(Link):
+    """The node over BLE (bleak): one frame per write or notification.
+
+    bleak is asynchronous; its event loop runs in a background thread and
+    notifications from the Response, Bulk and (with preview=True) Preview
+    characteristics go into one queue, in arrival order."""
+
+    def __init__(self, target: str | None, timeout: float = 4.0,
+                 retries: int = 3, preview: bool = False):
+        import asyncio
+        import queue
+        import threading
+
+        super().__init__(timeout, retries)
+        self.q: queue.Queue[bytes] = queue.Queue()
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever,
+                                       daemon=True)
+        self.thread.start()
+        self.client = self._run(self._connect(target, preview), 40.0)
+        self.max_frame = self.client.mtu_size - 3
+
+    def _run(self, coro, timeout: float | None = None):
+        import asyncio
+
+        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(
+            timeout)
+
+    async def _connect(self, target: str | None, preview: bool):
+        from bleak import BleakClient, BleakScanner
+
+        def match(dev, adv) -> bool:
+            uuids = [u.lower() for u in adv.service_uuids]
+            name = adv.local_name or dev.name or ""
+            if target is None:
+                return BLE_SERVICE in uuids
+            return (name == target or dev.address.lower() == target.lower())
+
+        dev = await BleakScanner.find_device_by_filter(match, timeout=15.0)
+        if dev is None:
+            raise SystemExit(f"No SISMO node found over BLE"
+                             f"{f' named {target}' if target else ''}.")
+        client = BleakClient(dev)
+        await client.connect()
+        self.port = f"BLE {dev.name or ''} {dev.address}".strip()
+        chars = [BLE_RESPONSE, BLE_BULK] + ([BLE_PREVIEW] if preview else [])
+        for uuid in chars:
+            await client.start_notify(uuid, self._on_notify)
+        return client
+
+    def _on_notify(self, _char, data: bytearray) -> None:
+        self.q.put(bytes(data))
+
+    def close(self) -> None:
+        try:
+            self._run(self.client.disconnect(), 10.0)
+        finally:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+
+    def _write(self, frame: bytes) -> None:
+        self._run(self.client.write_gatt_char(BLE_COMMAND, frame,
+                                              response=False), 10.0)
+
+    def frames(self, timeout: float):
+        import queue
+
+        while True:
+            try:
+                raw = self.q.get(timeout=timeout)
+            except queue.Empty:
+                return
+            try:
+                yield parse_frame(raw)
+            except ValueError:
+                self.bad_frames += 1
 
 
 # ---- Commands -----------------------------------------------------------
@@ -444,6 +559,178 @@ def cmd_erase_all(node: Node, args) -> None:
 def cmd_reboot(node: Node, args) -> None:
     node.request("REBOOT")
     print("Node rebooting")
+
+
+# ---- Live preview (docs/protocol.md 5.7) --------------------------------
+
+PREVIEW_HDR = "<IqHIB"            # frame, t_us, rate_hz, rate_mhz, axis
+PREVIEW_HDR_LEN = struct.calcsize(PREVIEW_HDR)  # 19
+PREVIEW_MODE = {"off": 0, "fft": 1, "raw": 2}
+AXES = "xyz"
+FFT_N = 2048
+
+assert PREVIEW_HDR_LEN == 19
+
+
+@dataclass
+class PreviewEvent:
+    kind: str                      # "fft" or "raw"
+    seq: int
+    frame: int
+    t_us: int
+    rate_hz: int
+    rate_mhz: int
+    axis: int
+    first_bin: int = 0
+    n_bins: int = 0
+    n_fft: int = FFT_N
+    scale: int = 0
+    mag_mg: np.ndarray | None = None   # FFT magnitudes, mg
+    lsb_per_g: int = 0
+    samples: np.ndarray | None = None  # raw, (n, 3) counts
+
+    @property
+    def rate(self) -> float:
+        """Measured input rate (RD-5), nominal if not measured yet."""
+        return self.rate_mhz / 1000 if self.rate_mhz else float(self.rate_hz)
+
+    def bin_hz(self, k: int | np.ndarray):
+        return k * self.rate / self.n_fft
+
+
+def decode_preview(fr: Frame) -> PreviewEvent:
+    """PREVIEW_FFT or PREVIEW_RAW event; raises ValueError otherwise."""
+    p = fr.payload
+    if fr.id not in (EVT_PREVIEW_FFT, EVT_PREVIEW_RAW) or len(p) < 19:
+        raise ValueError("not a preview event")
+    frame, t_us, rate_hz, rate_mhz, axis = struct.unpack_from(PREVIEW_HDR, p)
+    ev = PreviewEvent("fft" if fr.id == EVT_PREVIEW_FFT else "raw", fr.seq,
+                      frame, t_us, rate_hz, rate_mhz, axis)
+    body = p[PREVIEW_HDR_LEN:]
+    if ev.kind == "fft":
+        ev.n_fft, ev.first_bin, ev.n_bins, ev.scale = struct.unpack_from(
+            "<HHHB", body)
+        vals = body[7:]
+        if ev.scale == 0:
+            v = np.frombuffer(vals, "<u2", ev.n_bins).astype(float)
+            ev.mag_mg = v / 10.0                    # 0.1 mg units
+        else:
+            v = np.frombuffer(vals, "u1", ev.n_bins).astype(float)
+            ev.mag_mg = np.where(v > 0, 0.01 * 10 ** (v / 40.0), 0.0)
+    else:
+        ev.lsb_per_g, n = struct.unpack_from("<HH", body)
+        ev.samples = np.frombuffer(body[4:], "<i2", 3 * n).reshape(n, 3)
+    return ev
+
+
+def get_preview(node: Link) -> dict:
+    mode, axes, fft_max, scale, raw_rate = struct.unpack(
+        "<BBHBH", node.request("GET_PREVIEW").payload)
+    return {"mode": mode, "axes": axes, "fft_max_hz": fft_max,
+            "fft_scale": scale, "raw_rate_hz": raw_rate}
+
+
+def set_preview(node: Link, cfg: dict) -> None:
+    node.request("SET_PREVIEW", struct.pack(
+        "<BBHBH", cfg["mode"], cfg["axes"], cfg["fft_max_hz"],
+        cfg["fft_scale"], cfg["raw_rate_hz"]))
+
+
+def cmd_preview(node: Link, args) -> None:
+    if not isinstance(node, BleNode):
+        raise SystemExit("The live preview is sent over BLE only: add --ble.")
+    cfg = get_preview(node)
+    if args.mode is not None:
+        cfg["mode"] = PREVIEW_MODE[args.mode]
+    if args.axes is not None:
+        cfg["axes"] = sum(1 << AXES.index(c) for c in set(args.axes))
+    if args.max_hz is not None:
+        cfg["fft_max_hz"] = args.max_hz
+    if args.scale is not None:
+        cfg["fft_scale"] = 0 if args.scale == "lin" else 1
+    if args.raw_rate is not None:
+        cfg["raw_rate_hz"] = args.raw_rate
+    set_preview(node, cfg)
+    mode = {v: k for k, v in PREVIEW_MODE.items()}[cfg["mode"]]
+    rate = struct.unpack("<H", node.request("GET_RATE").payload)[0]
+    print(f"Preview {mode}, axes "
+          f"{''.join(a for i, a in enumerate(AXES) if cfg['axes'] >> i & 1)}"
+          f", FFT 0-{cfg['fft_max_hz']} Hz "
+          f"{'linear' if cfg['fft_scale'] == 0 else 'log'}, raw "
+          f"{cfg['raw_rate_hz']} Hz; sensor {rate} Hz nominal, "
+          f"max frame {node.max_frame} B")
+    if cfg["mode"] == 0:
+        return
+
+    out = open(args.out, "w", encoding="utf-8") if args.out else None
+    total_bins = min(cfg["fft_max_hz"] * FFT_N // rate + 1, FFT_N // 2 + 1)
+    spectra: dict[tuple[int, int], np.ndarray] = {}
+    raw_buf: list[np.ndarray] = []
+    raw_t: list[int] = []
+    n_evt = n_bytes = lost = 0
+    last_seq: int | None = None
+    last_print = time.monotonic()
+    t_end = time.monotonic() + args.seconds
+    first_ev: PreviewEvent | None = None
+    last_ev: PreviewEvent | None = None
+    while time.monotonic() < t_end:
+        for fr in node.frames(1.0):
+            if fr.id not in (EVT_PREVIEW_FFT, EVT_PREVIEW_RAW):
+                continue
+            ev = decode_preview(fr)
+            n_evt += 1
+            n_bytes += len(fr.payload) + 7
+            if last_seq is not None and ev.seq != (last_seq + 1) & 0xFF:
+                lost += (ev.seq - last_seq - 1) & 0xFF
+            last_seq = ev.seq
+            first_ev = first_ev or ev
+            last_ev = ev
+            if out:
+                rec = {"kind": ev.kind, "seq": ev.seq, "frame": ev.frame,
+                       "t_us": ev.t_us, "rate_hz": ev.rate_hz,
+                       "rate_mhz": ev.rate_mhz, "axis": ev.axis}
+                if ev.kind == "fft":
+                    rec.update(first_bin=ev.first_bin,
+                               mag_mg=np.round(ev.mag_mg, 2).tolist())
+                else:
+                    rec.update(lsb_per_g=ev.lsb_per_g,
+                               samples=ev.samples.tolist())
+                out.write(json.dumps(rec) + "\n")
+            if ev.kind == "fft":
+                key = (ev.frame, ev.axis)
+                spec = spectra.setdefault(key, np.full(total_bins, np.nan))
+                spec[ev.first_bin:ev.first_bin + ev.n_bins] = ev.mag_mg
+                if ev.first_bin + ev.n_bins >= total_bins:
+                    s = spectra.pop(key)
+                    k = int(np.nanargmax(s[1:])) + 1     # skip DC
+                    print(f"  frame {ev.frame:5}  t {ev.t_us / 1e6:9.3f} s  "
+                          f"{AXES[ev.axis]}: peak {ev.bin_hz(k):6.2f} Hz "
+                          f"{s[k]:8.2f} mg  (fs {ev.rate:.3f} Hz)")
+            else:
+                raw_buf.append(ev.samples)
+                raw_t.append(ev.t_us)
+                if time.monotonic() - last_print >= 1.0 and len(raw_t) > 1:
+                    x = np.concatenate(raw_buf) * 1000.0 / ev.lsb_per_g
+                    out_rate = (len(x) - len(ev.samples)) / (
+                        (raw_t[-1] - raw_t[0]) / 1e6)
+                    mean = x.mean(axis=0)
+                    rms = x.std(axis=0)
+                    print(f"  t {ev.t_us / 1e6:9.3f} s  {len(x)} samples at "
+                          f"{out_rate:.2f} Hz  mean x {mean[0]:7.1f} y "
+                          f"{mean[1]:7.1f} z {mean[2]:7.1f} mg  ac rms "
+                          f"{rms[0]:6.2f} {rms[1]:6.2f} {rms[2]:6.2f} mg")
+                    raw_buf.clear()
+                    raw_t.clear()
+                    last_print = time.monotonic()
+            if time.monotonic() >= t_end:
+                break
+    if out:
+        out.close()
+    if first_ev is None or last_ev is None:
+        raise SystemExit("No preview event received.")
+    span = max((last_ev.t_us - first_ev.t_us) / 1e6, 1e-6)
+    print(f"{n_evt} events, {lost} lost, {n_bytes / span:.0f} B/s over "
+          f"{span:.1f} s of node time")
 
 
 # ---- Bulk download ------------------------------------------------------
@@ -804,9 +1091,13 @@ def cmd_export(args) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(
-        description="SISMO node tool: commands and session download over "
-                    "USB (docs/protocol.md).")
+        description="SISMO node tool: commands, session download and live "
+                    "preview over USB or BLE (docs/protocol.md).")
     ap.add_argument("--port", help="serial port (default: find the node)")
+    ap.add_argument("--ble", action="store_true",
+                    help="use BLE instead of USB")
+    ap.add_argument("--ble-name", help="BLE: advertised name (e.g. SISMO-1) or "
+                    "address (default: first SISMO node found)")
     ap.add_argument("--timeout", type=float, default=4.0,
                     help="seconds to wait for an answer (default 4)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -831,6 +1122,17 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("erase-all", help="erase every session")
     p.add_argument("--yes", action="store_true", help="no confirmation")
     sub.add_parser("reboot", help="reboot the node")
+    p = sub.add_parser("preview", help="show the live preview (BLE only)")
+    p.add_argument("--seconds", type=float, default=10.0,
+                   help="how long to listen (default 10)")
+    p.add_argument("--mode", choices=list(PREVIEW_MODE),
+                   help="set the preview mode first (saved on the node)")
+    p.add_argument("--axes", help="FFT axes, e.g. xyz or z")
+    p.add_argument("--max-hz", type=int, help="FFT band upper edge, 1-200")
+    p.add_argument("--scale", choices=["lin", "log"], help="FFT scale")
+    p.add_argument("--raw-rate", type=int, choices=[100, 200, 400],
+                   help="decimated raw rate")
+    p.add_argument("--out", help="also write every event to this .jsonl")
     for name, hlp in (("download", "download a session and export it"),
                       ("export", "export a downloaded .bin file")):
         p = sub.add_parser(name, help=hlp)
@@ -854,13 +1156,18 @@ def main(argv: list[str] | None = None) -> None:
         cmd_export(args)
         return
 
-    node = Node(args.port, timeout=args.timeout)
+    if args.ble:
+        node: Link = BleNode(args.ble_name, timeout=args.timeout,
+                             preview=(args.cmd == "preview"))
+    else:
+        node = Node(args.port, timeout=args.timeout)
     try:
         {"info": cmd_info, "status": cmd_status, "list": cmd_list,
          "start": cmd_start, "stop": cmd_stop, "config": cmd_config,
          "selftest": cmd_selftest, "erase": cmd_erase,
          "erase-all": cmd_erase_all, "reboot": cmd_reboot,
-         "download": cmd_download}[args.cmd](node, args)
+         "download": cmd_download, "preview": cmd_preview}[args.cmd](
+             node, args)
     except ProtocolError as exc:
         raise SystemExit(str(exc)) from None
     finally:

@@ -4,7 +4,8 @@
  *
  * ADXL313 streaming at 3200 Hz with hardware INT1 timestamps (step 5),
  * recording to the flash log (step 6), TMP1075 one-shot temperature,
- * command protocol over USB CDC-ACM (step 7).
+ * command protocol over USB CDC-ACM (step 7) and BLE, with the live
+ * preview over BLE (step 8).
  * Prints a rate and loss check and a temperature every minute on the
  * console (J-Link virtual COM port), which also carries the bench shell
  * (bench_shell.c).
@@ -20,6 +21,7 @@
 
 #include <app_version.h>
 
+#include "preview.h"
 #include "proto_service.h"
 #include "recorder.h"
 #include "sampling.h"
@@ -122,9 +124,13 @@ int main(void)
     {
         LOG_ERR("command protocol not available");
     }
+    else if (preview_start() != 0)
+    {
+        LOG_ERR("live preview not available");
+    }
     else
     {
-        /* commands over USB */
+        /* commands over USB and BLE, preview over BLE */
     }
 
     for (;;)

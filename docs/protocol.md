@@ -78,21 +78,58 @@ followed by a 0x00 delimiter.
 One frame per ATT write or notification, with no extra wrapping, because the
 link layer already delimits packets.
 
-- Maximum frame = negotiated ATT MTU − 3. With 2M PHY, data length extension
-  and a large MTU this is several hundred bytes; the node sizes events to
-  fit.
-- Sketch for step 8, one custom service:
+- Maximum frame = negotiated ATT MTU − 3. The node offers ATT MTU 498, so
+  frames go up to **495 bytes**; `GET_VERSION` reports the value for the
+  connection that asks. The node sizes events to fit.
+- One custom service (step 8, `src/transport/ble/`). UUIDs
+  `6016000n-02fa-4f83-9fde-2e1481c4853a`:
 
-| Characteristic | Properties | Carries |
-| --- | --- | --- |
-| Command | write without response | Requests |
-| Response | notify | Responses |
-| Preview | notify | `PREVIEW_*` events |
-| Bulk | notify | `BULK_*` events |
+| n | Characteristic | Properties | Carries |
+| --- | --- | --- | --- |
+| 1 | (service) | | |
+| 2 | Command | write without response, write | Requests, up to 64 bytes |
+| 3 | Response | notify | Responses |
+| 4 | Preview | notify | `PREVIEW_*` events |
+| 5 | Bulk | notify | `BULK_*` events |
 
 Keeping preview and bulk on their own characteristics lets the central
 subscribe only to what it needs. Bulk download competes with preview for
-airtime; the node pauses preview during a download (**P-4**).
+airtime; the node pauses preview during a download (**P-4**), over BLE or
+USB.
+
+- Write with response is accepted too, for phone apps that only offer it.
+- Advertising: connectable, every 100–150 ms, name `SISMO-<node_id>`
+  (`SISMO` while the ID is 0), the service UUID in the scan response. The
+  name follows `SET_IDENTITY` from the next advertising. One connection at
+  a time.
+- On connection the node asks for the 2M PHY and 251-byte data length. It
+  prefers a 15–30 ms connection interval, and asks for 7.5–15 ms while a BLE
+  download runs. The central decides.
+- No pairing or encryption yet: anyone in range can connect. This is an
+  open question for the final firmware; `ERASE_ALL` still needs its
+  two-step confirmation.
+- The preview is sent over BLE only, while a central is subscribed to
+  Preview and the mode is not off. USB carries no preview in v1.
+- Flow control: at most 8 notifications are queued in the stack. Preview
+  events that find no room are dropped (the receiver sees the `seq` gap);
+  bulk events wait for room.
+- A BLE download uses chunks of 495 − 7 − 6 = **482 bytes**, so a 4096-byte
+  block takes 9 `BULK_DATA` events. If the central stops taking them (link
+  lost, notifications off), the 5 s stall rule below cancels the download.
+
+Measured on the DK with a Windows 11 PC (MediaTek adapter, `tools/sismo_dl.py
+--ble`), step 8:
+
+| What | Result |
+| --- | --- |
+| Link | 2M PHY both ways, data length 251 bytes, ATT MTU 498 |
+| Connection interval | Windows takes 15 ms, then 30 ms after the node's update request; 15 ms during a download (it does not grant 7.5 ms) |
+| Download, 1.2 MB session | **131–142 kB/s**, every block CRC good (25 MB in about 3 min) |
+| Download at a 30 ms interval (first build, no fast request) | 89 kB/s |
+| FFT preview, 3 axes at 3200 Hz | one frame per axis every 0.621 s, one event per axis, 1.42–1.52 kB/s, none lost |
+| Raw preview, 200 Hz | 206.0 Hz real, 40 samples per event, 1.44 kB/s, none lost |
+| Recording 25 s with the FFT preview on | 123 blocks, no `GAP`, every sample; block jitter 19.5 µs (13.5 µs without BLE) |
+| USB while BLE is connected | USB class check 5/5, 635–663 kB/s |
 
 ## 4. Status codes
 
@@ -303,7 +340,7 @@ reliable and ordered at link level, and the CRC catches the rest.
 
 Target throughput: about 100 kB/s over BLE (25 MB in about 4 min, as in the
 spec). Over USB, more than 420 kB/s is needed for "25 MB in under a minute".
-Measure both in steps 7 and 8.
+Measured over BLE in step 8: 131–142 kB/s to a Windows PC (section 3.2).
 
 Measured over USB (step 7, DK to a Windows 11 PC, `tools/sismo_dl.py`):
 **637–647 kB/s**, every block CRC good (25 MB in about 40 s; the DK's 8 MB
@@ -438,7 +475,10 @@ receiver needs no other state.
 | u16 or u8 | magnitudes | `n_bins` values |
 
 - One event per axis. A spectrum that does not fit in one frame is sent as
-  several events, each with its own `first_bin`.
+  several events, each with its own `first_bin` (at ATT MTU 247: 105 + 24
+  bins at 3200 Hz; at MTU 498 one event).
+- Built by `src/preview/preview_engine.c` (host-tested on native_sim), fed
+  from the sampling thread through a queue to a low-priority thread.
 - Bin k is at k × `rate_mhz` / 1000 / `n_fft` Hz (k × `rate_hz` / `n_fft`
   if `rate_mhz` is 0).
 - Linear scale: u16, amplitude in 0.1 mg units, so a sine of amplitude A mg
@@ -466,7 +506,13 @@ receiver needs no other state.
 - The real output rate is `raw_rate_hz` × `rate_mhz` / (1000 × `rate_hz`)
   (about 3 % off the nominal 100, 200 or 400 Hz).
 - `t_us` is the time the first sample stands for: the filter delay
-  (about 105 ms at 200 Hz) is already subtracted.
+  (about 105 ms at 200 Hz) is already subtracted, scaled to the measured
+  rate. Output m stands for input m × D (D = rate_hz / raw_rate_hz), as
+  CMSIS `arm_fir_decimate_f32` computes it (checked with an impulse, step 8).
+  Host test: a 20 Hz sine comes out within 0.64 counts of 500 at the times
+  the headers give.
+- After the preview starts, or after a gap, the filters start from zero:
+  the first ~0.2 s ramp up from 0 (z reads low for a moment).
 - Coefficients: `src/dsp/dsp_fir_tables.c`, generated by
   `tools/gen_fir.py`.
 

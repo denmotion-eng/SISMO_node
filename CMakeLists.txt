@@ -14,6 +14,8 @@ target_include_directories(app PRIVATE
     src/timesync
     src/health
     src/transport/usb
+    src/transport/ble
+    src/preview
     lib/adxl313
 )
 
@@ -36,6 +38,9 @@ target_sources(app PRIVATE
     src/protocol/proto_service.c
     src/transport/usb/usb_transport.c
     src/transport/usb/usb_device.c
+    src/transport/ble/ble_transport.c
+    src/preview/preview_engine.c
+    src/preview/preview.c
     src/bench_shell.c
     # ADXL313: driver core + Zephyr port only. adxl313_port_xspi.* and
     # main_probe.* are Vitis references and are not built.
