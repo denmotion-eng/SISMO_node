@@ -39,6 +39,8 @@ static nrfx_timer_t       s_timer =
 static struct onoff_client s_hfxo_cli;
 static nrfx_gppi_handle_t  s_gppi;
 static bool                s_ready;
+static uint32_t            s_ref_timer;
+static int64_t             s_ref_up_us;
 
 /* ---- Private helpers --------------------------------------------------- */
 
@@ -139,6 +141,8 @@ int32_t ts_capture_init(const struct device *gpio_port, uint32_t abs_pin)
 
     nrfx_gppi_conn_enable(s_gppi);
     nrfx_timer_enable(&s_timer);
+    s_ref_up_us = (int64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks());
+    s_ref_timer = ts_capture_now();
     s_ready = true;
 
     return 0;
@@ -152,4 +156,13 @@ uint32_t ts_capture_edge(void)
 uint32_t ts_capture_now(void)
 {
     return nrfx_timer_capture(&s_timer, TS_CC_NOW);
+}
+
+void ts_capture_ref(uint32_t *timer, int64_t *uptime_us)
+{
+    if ((timer != NULL) && (uptime_us != NULL))
+    {
+        *timer     = s_ref_timer;
+        *uptime_us = s_ref_up_us;
+    }
 }

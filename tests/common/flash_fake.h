@@ -24,7 +24,9 @@ typedef struct
     int64_t   budget;      /**< Bytes left before power loss; < 0: none */
     bool      dead;        /**< Powered off until flash_fake_power_on()  */
     uint32_t  violations;  /**< Programs that tried to set a bit to 1    */
-    uint32_t  erases;      /**< Sector erases                            */
+    uint32_t  erases;      /**< Sectors erased (a 64 KB erase counts 16) */
+    uint32_t  erase_calls; /**< Erase calls                              */
+    uint32_t  erase_64k;   /**< Erase calls of 64 KB                     */
     uint32_t  programs;    /**< Program calls                            */
 } flash_fake_t;
 

@@ -14,14 +14,15 @@
 #define IDX_RECORD_MAGIC     (0x58444953UL)  /* "SIDX" */
 #define IDX_VERSION          (1U)
 
-#define IDX_SECTOR_HDR_LEN   (16U)
+#define IDX_SECTOR_HDR_LEN   (32U)
 #define IDX_RECORD_LEN       (64U)
 
 /* Sector header offsets. */
 #define SH_OFS_MAGIC         (0U)
 #define SH_OFS_VERSION       (4U)
 #define SH_OFS_GENERATION    (8U)
-#define SH_OFS_CRC           (12U)
+#define SH_OFS_NEXT_ID       (12U)   /* RD-3: never decreases */
+#define SH_OFS_CRC           (28U)
 
 /* Record offsets (docs/log_format.md 5.2). */
 #define RC_OFS_MAGIC         (0U)
@@ -187,9 +188,10 @@ static bool prv_decode(const uint8_t *r, log_session_t *s)
     return true;
 }
 
-/* Read a sector header. LOG_OK and *gen if valid. */
+/* Read a sector header. LOG_OK, *gen and *next_id if valid. */
 static log_status_t prv_read_sector_hdr(const log_index_t *idx,
-                                        uint8_t sector, uint32_t *gen)
+                                        uint8_t sector, uint32_t *gen,
+                                        uint32_t *next_id)
 {
     uint8_t      h[IDX_SECTOR_HDR_LEN];
     log_status_t st;
@@ -203,6 +205,7 @@ static log_status_t prv_read_sector_hdr(const log_index_t *idx,
              crc32_ieee(h, (size_t)SH_OFS_CRC)))
         {
             *gen = le_get_u32(&h[SH_OFS_GENERATION]);
+            *next_id = le_get_u32(&h[SH_OFS_NEXT_ID]);
         }
         else
         {
@@ -238,6 +241,8 @@ log_status_t log_index_load(log_index_t *idx, const log_flash_t *flash)
 {
     uint32_t     gen0 = 0U;
     uint32_t     gen1 = 0U;
+    uint32_t     next0 = 0U;
+    uint32_t     next1 = 0U;
     log_status_t st0;
     log_status_t st1;
     log_status_t st = LOG_OK;
@@ -253,8 +258,8 @@ log_status_t log_index_load(log_index_t *idx, const log_flash_t *flash)
     (void)memset(idx, 0, sizeof(*idx));
     idx->flash = flash;
 
-    st0 = prv_read_sector_hdr(idx, 0U, &gen0);
-    st1 = prv_read_sector_hdr(idx, 1U, &gen1);
+    st0 = prv_read_sector_hdr(idx, 0U, &gen0, &next0);
+    st1 = prv_read_sector_hdr(idx, 1U, &gen1, &next1);
     if ((st0 == LOG_ERR_FLASH) || (st1 == LOG_ERR_FLASH))
     {
         return LOG_ERR_FLASH;
@@ -270,11 +275,13 @@ log_status_t log_index_load(log_index_t *idx, const log_flash_t *flash)
     {
         idx->sector     = 0U;
         idx->generation = gen0;
+        idx->next_id    = next0;
     }
     else
     {
         idx->sector     = 1U;
         idx->generation = gen1;
+        idx->next_id    = next1;
     }
     idx->valid = true;
 
@@ -312,6 +319,7 @@ log_status_t log_index_rewrite(log_index_t *idx, const log_session_t *recs,
     uint8_t      new_sector;
     uint8_t      old_sector;
     uint32_t     new_gen;
+    uint32_t     next_id;
     uint8_t      i;
     log_status_t st;
 
@@ -333,6 +341,18 @@ log_status_t log_index_rewrite(log_index_t *idx, const log_session_t *recs,
     }
     old_sector = (uint8_t)(1U - new_sector);
 
+    /* RD-3: the counter never decreases. It covers every ID the current
+     * index knows (also those being dropped, e.g. by Erase all) and the
+     * records being written (e.g. rebuilt by a header scan). */
+    next_id = log_index_next_id(idx);
+    for (i = 0U; i < count; i++)
+    {
+        if (recs[i].session_id >= next_id)
+        {
+            next_id = recs[i].session_id + 1U;
+        }
+    }
+
     /* Records first, sector header last: the new sector only becomes
      * valid once it is complete. */
     st = prv_erase_sector(idx, new_sector);
@@ -347,6 +367,7 @@ log_status_t log_index_rewrite(log_index_t *idx, const log_session_t *recs,
         le_put_u32(&h[SH_OFS_MAGIC], IDX_SECTOR_MAGIC);
         h[SH_OFS_VERSION] = (uint8_t)IDX_VERSION;
         le_put_u32(&h[SH_OFS_GENERATION], new_gen);
+        le_put_u32(&h[SH_OFS_NEXT_ID], next_id);
         le_put_u32(&h[SH_OFS_CRC], crc32_ieee(h, (size_t)SH_OFS_CRC));
         st = prv_program(idx, prv_sector_ofs(new_sector), h, sizeof(h));
     }
@@ -365,6 +386,7 @@ log_status_t log_index_rewrite(log_index_t *idx, const log_session_t *recs,
         idx->next_slot  = count;
         idx->sector     = new_sector;
         idx->generation = new_gen;
+        idx->next_id    = next_id;
         idx->valid      = true;
 
         /* Only now drop the old copy. */
@@ -510,4 +532,16 @@ uint32_t log_index_max_id(const log_index_t *idx)
         }
     }
     return max;
+}
+
+uint32_t log_index_next_id(const log_index_t *idx)
+{
+    uint32_t next = idx->next_id;
+    uint32_t max  = log_index_max_id(idx);
+
+    if ((max + 1U) > next)
+    {
+        next = max + 1U;  /* 0 if max is 0xFFFFFFFF: ID space exhausted */
+    }
+    return next;
 }

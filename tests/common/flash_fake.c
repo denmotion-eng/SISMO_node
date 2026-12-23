@@ -72,6 +72,11 @@ static int32_t prv_erase(void *ctx, uint32_t offset, size_t len)
     }
     (void)memset(&f->mem[offset], 0xFF, len);
     f->erases += (uint32_t)(len / LOG_BLOCK_SIZE);
+    f->erase_calls++;
+    if (len == (16U * LOG_BLOCK_SIZE))
+    {
+        f->erase_64k++;
+    }
     return 0;
 }
 

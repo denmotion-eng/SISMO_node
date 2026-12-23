@@ -1,6 +1,7 @@
 /**
  * @file    log_index.h
- * @brief   Session index: two 4 KB sectors used in turn, 63 records of 64
+ * @brief   Session index: two 4 KB sectors used in turn, a 32-byte sector
+ *          header (RD-3 next-ID counter) and 63 records of 64
  *          bytes each (docs/log_format.md, section 5).
  *
  * The index keeps a RAM copy of every record. Records are written in two
@@ -73,6 +74,7 @@ typedef struct
     bool               valid;       /**< A sector has been loaded/written */
     uint8_t            sector;      /**< Current sector, 0 or 1           */
     uint32_t           generation;
+    uint32_t           next_id;     /**< RD-3 counter from the sector header */
     uint8_t            next_slot;   /**< First never-written slot         */
     uint8_t            count;       /**< Records in rec[]                 */
     log_session_t      rec[LOG_INDEX_SLOTS];  /**< In slot order         */
@@ -115,6 +117,14 @@ bool log_index_find(const log_index_t *idx, uint32_t session_id,
 
 /** Highest session ID in the index (deleted included), 0 if empty. */
 uint32_t log_index_max_id(const log_index_t *idx);
+
+/**
+ * ID for a local Start (RD-3): the larger of the sector header counter and
+ * the highest ID + 1. Never decreases, also across Erase all, so a new
+ * session never shares its ID with stale blocks. 0 if the ID space is
+ * exhausted.
+ */
+uint32_t log_index_next_id(const log_index_t *idx);
 
 #ifdef __cplusplus
 }

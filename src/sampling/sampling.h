@@ -19,6 +19,7 @@
 #ifndef SAMPLING_H
 #define SAMPLING_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "adxl313.h"
@@ -41,6 +42,11 @@ typedef struct
     uint32_t      bus_errors;   /**< Driver calls that failed             */
     uint32_t      redrains;     /**< INT1 still high after a drain        */
     uint32_t      missed_edges; /**< INT1 found high with no edge queued  */
+    uint32_t      lost;         /**< Samples estimated lost (overruns)    */
+    uint32_t      lost_events;  /**< Drains that reported a loss          */
+    uint32_t      stale_edges;  /**< Edges captured during a drain        */
+    int32_t       diff_min_us;  /**< Edge time minus predicted, minimum   */
+    int32_t       diff_max_us;  /**< Edge time minus predicted, maximum   */
     adxl313_raw_t last;         /**< Most recent sample (raw counts)      */
 } sampling_stats_t;
 
@@ -54,6 +60,34 @@ typedef struct
  * @return 0 on success, negative value otherwise.
  */
 int32_t sampling_start(adxl313_odr_t odr, adxl313_range_t range);
+
+/** Largest number of samples in one chunk handed to the sink. */
+#define SAMPLING_CHUNK_MAX  (24U)
+
+/** A run of consecutive samples, as drained from the FIFO. */
+typedef struct
+{
+    int64_t       t_first_us;   /**< Time of s[0], log time base           */
+    uint32_t      lost_before;  /**< Samples lost just before s[0]         */
+    uint32_t      period_ns;    /**< Measured sample period                */
+    uint16_t      n;            /**< Samples in s[]                        */
+    bool          synced;       /**< t_first_us is on the synced base      */
+    adxl313_raw_t s[SAMPLING_CHUNK_MAX];
+} sampling_chunk_t;
+
+/**
+ * Receives every chunk, in the sampling thread (highest priority): it must
+ * not block. The recorder queues chunks for the flash thread.
+ */
+typedef void (*sampling_sink_t)(const sampling_chunk_t *chunk);
+
+/** Set the sink (NULL: samples are counted, not passed on). */
+void sampling_set_sink(sampling_sink_t sink);
+
+/** Running configuration: nominal rate (Hz), range code, scale. */
+uint16_t sampling_rate_hz(void);
+uint8_t  sampling_range(void);
+uint16_t sampling_lsb_per_g(void);
 
 /** Copy the current counters (consistent snapshot). */
 void sampling_stats_get(sampling_stats_t *stats);

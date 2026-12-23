@@ -2,10 +2,11 @@
  * @file    main.c
  * @brief   SISMO node firmware entry point.
  *
- * Step 5 bring-up: ADXL313 FIFO streaming at 3200 Hz with INT1 watermark
- * interrupts and hardware edge timestamps, plus a TMP1075 one-shot
- * temperature reading. Prints a status line every second and a rate and
- * loss check every 10 s on the log backend (J-Link virtual COM port).
+ * ADXL313 streaming at 3200 Hz with hardware INT1 timestamps (step 5),
+ * recording to the flash log (step 6), TMP1075 one-shot temperature.
+ * Prints a rate and loss check and a temperature every minute on the
+ * console (J-Link virtual COM port), which also carries the bench shell
+ * (bench_shell.c).
  *
  * Style: BARR-C naming, MISRA-inspired subset.
  */
@@ -20,6 +21,7 @@
 
 #include <app_version.h>
 
+#include "recorder.h"
 #include "sampling.h"
 #include "ts_capture.h"
 
@@ -28,8 +30,8 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 /** Status line period in milliseconds. */
 #define MAIN_STATUS_PERIOD_MS   (1000U)
 
-/** Rate and loss check, and temperature reading, every N status lines. */
-#define MAIN_CHECK_EVERY        (10U)
+/** Rate and loss check, and temperature reading, every N periods. */
+#define MAIN_CHECK_EVERY        (60U)
 
 /** FIFO depth: entries at or above this mean samples may be lost. */
 #define MAIN_FIFO_FULL          (32U)
@@ -106,7 +108,6 @@ static void prv_check_report(const sampling_stats_t *s)
 int main(void)
 {
     sampling_stats_t s;
-    adxl313_mg_t     mg = { 0, 0, 0 };
     uint32_t         tick = 0U;
     int32_t          rc;
 
@@ -120,25 +121,23 @@ int main(void)
         LOG_ERR("sampling start failed (%d)", rc);
     }
 
+    /* After sampling: the recorder attaches to the sampling sink. A log
+     * failure leaves sampling running. */
+    if (recorder_init() != 0)
+    {
+        LOG_ERR("recorder not available");
+    }
+
     for (;;)
     {
         (void)k_msleep(MAIN_STATUS_PERIOD_MS);
         tick++;
 
-        if (rc == 0)
-        {
-            sampling_stats_get(&s);
-            (void)sampling_raw_to_mg(&s.last, &mg);
-            LOG_INF("t=%us edges %u samples %u maxFIFO %u | "
-                    "x %d y %d z %d mg",
-                    tick, s.edges, (unsigned int)s.samples, s.max_entries,
-                    (int)mg.x, (int)mg.y, (int)mg.z);
-        }
-
         if ((tick % MAIN_CHECK_EVERY) == 0U)
         {
             if (rc == 0)
             {
+                sampling_stats_get(&s);
                 prv_check_report(&s);
             }
             prv_temp_report();

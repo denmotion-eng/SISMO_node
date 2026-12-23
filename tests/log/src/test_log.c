@@ -467,7 +467,7 @@ ZTEST(log, test_erase_all)
     reboot();
     zassert_equal(log_store_session_count(&g_store), 0U, "still empty");
 
-    zassert_equal(start(0U), 1U, "ids restart");
+    zassert_equal(start(0U), 3U, "RD-3: IDs never restart");
     zassert_equal(append(0U, 10U), LOG_OK, "append");
     zassert_equal(log_store_stop(&g_store, 0U), LOG_OK, "stop");
 
@@ -552,15 +552,146 @@ ZTEST(log, test_log_full)
                   "cannot start");
 }
 
-ZTEST(log, test_prepare_erases_ahead)
-{
-    uint32_t e0;
+/* ---- Erase ahead (RD-2) ------------------------------------------------ */
 
+/* Fill the log area with a non-blank pattern, as old sessions would. */
+static void dirty_log_area(void)
+{
+    (void)memset(&g_mem[LOG_FIRST_LOG_BLOCK * LOG_BLOCK_SIZE], 0x00,
+                 TEST_LOG_BLOCKS * LOG_BLOCK_SIZE);
+}
+
+ZTEST(log, test_prepare_skips_blank_blocks)
+{
+    uint32_t calls = g_fake.erase_calls;
+
+    zassert_equal(log_store_prepare(&g_store, 40U), LOG_OK, "prepare");
+    zassert_equal(g_fake.erase_calls, calls, "fresh flash: no erase");
+    /* 40 rounds up to the end of the 64 KB group: log block 43. */
+    zassert_equal(g_store.stats.skipped, 44U, "44 blank blocks skipped");
+
+    /* After a reboot the blank blocks are checked again, not erased. */
+    reboot();
+    calls = g_fake.erase_calls;
+    zassert_equal(log_store_prepare(&g_store, 40U), LOG_OK, "prepare");
+    zassert_equal(g_fake.erase_calls, calls, "still no erase");
+}
+
+ZTEST(log, test_prepare_uses_64k_erases)
+{
+    uint32_t i;
+    uint32_t calls;
+
+    dirty_log_area();
+    reboot();
+    calls = g_fake.erase_calls;
+    zassert_equal(log_store_prepare(&g_store, TEST_LOG_BLOCKS), LOG_OK,
+                  "prepare all");
+
+    /* Log block b is partition block 4 + b: the first 64 KB boundary is
+     * log block 12, then 7 groups of 16 up to block 123. */
+    zassert_equal(g_store.stats.erased_4k, 12U, "12 single sectors");
+    zassert_equal(g_store.stats.erased_64k, 7U, "7 block erases");
+    zassert_equal(g_fake.erase_64k, 7U, "fake saw 7 block erases");
+    zassert_equal(g_fake.erase_calls - calls, 19U, "19 erase calls");
+    for (i = LOG_FIRST_LOG_BLOCK * LOG_BLOCK_SIZE; i < TEST_SIZE; i++)
+    {
+        zassert_equal(g_mem[i], 0xFFU, "byte %u not erased", i);
+    }
+
+    /* Everything is ready: a recording erases nothing. */
+    calls = g_fake.erase_calls;
     (void)start(1U);
-    e0 = g_fake.erases;
-    zassert_equal(log_store_prepare(&g_store, 8U), LOG_OK, "prepare");
-    zassert_equal(g_fake.erases - e0, 8U, "8 blocks erased ahead");
-    zassert_equal(append(0U, SPB + 1U), LOG_OK, "one block");
-    zassert_equal(g_fake.erases - e0, 8U, "no erase in the write path");
+    zassert_equal(append(0U, 5U * SPB), LOG_OK, "append");
+    zassert_equal(log_store_stop(&g_store, 0U), LOG_OK, "stop");
+    zassert_equal(g_fake.erase_calls, calls, "no erase while recording");
+}
+
+/* The recorder erases ahead a few blocks per step: the steps must still
+ * line up on 64 KB groups (found on the DK: steps of 16 from block 1 never
+ * did, so everything was erased 4 KB at a time). */
+ZTEST(log, test_prepare_in_steps_uses_64k_erases)
+{
+    uint32_t ahead;
+    uint32_t steps = 0U;
+
+    dirty_log_area();
+    reboot();
+    zassert_equal(log_store_erase_all(&g_store), LOG_OK, "erase all");
+    zassert_equal(g_store.erased_end, 1U, "erase all clears block 0 only");
+    g_store.stats.erased_4k  = 0U;
+    g_store.stats.erased_64k = 0U;
+
+    do
+    {
+        ahead = g_store.erased_end - g_store.wp;
+        zassert_equal(log_store_prepare(&g_store, ahead + 16U), LOG_OK,
+                      "prepare step");
+        steps++;
+    } while ((g_store.erased_end < TEST_LOG_BLOCKS) && (steps < 100U));
+
+    /* Blocks 1..11 one by one, then 7 groups of 16 (blocks 12..123). */
+    zassert_equal(g_store.stats.erased_4k, 11U, "11 single sectors");
+    zassert_equal(g_store.stats.erased_64k, 7U, "7 block erases");
+}
+
+ZTEST(log, test_write_path_erases_4k_only)
+{
+    dirty_log_area();
+    reboot();
+    (void)start(1U);
+    zassert_equal(append(0U, 20U * SPB), LOG_OK, "append 20 blocks");
+    zassert_equal(log_store_stop(&g_store, 0U), LOG_OK, "stop");
+    zassert_equal(g_fake.erase_64k, 0U, "never a 64 KB erase");
+    zassert_equal(g_store.stats.erased_4k, 21U, "20 blocks + 1 ahead");
+}
+
+/* ---- Session IDs (RD-3) ------------------------------------------------ */
+
+ZTEST(log, test_session_ids_never_reused)
+{
+    log_block_hdr_t hdr;
+
+    zassert_equal(start(0U), 1U, "first");
+    zassert_equal(append(0U, 4U * SPB), LOG_OK, "A, 4 blocks");
+    zassert_equal(log_store_stop(&g_store, 0U), LOG_OK, "stop");
+    zassert_equal(start(0U), 2U, "second");
+    zassert_equal(append(0U, 2U * SPB), LOG_OK, "B");
+    zassert_equal(log_store_stop(&g_store, 0U), LOG_OK, "stop");
+
+    /* The counter survives Erase all and a reboot. */
+    zassert_equal(log_store_erase_all(&g_store), LOG_OK, "erase all");
+    reboot();
+    zassert_equal(log_index_next_id(&g_store.index), 3U, "counter kept");
+    zassert_equal(start(0U), 3U, "third, not 1");
+    zassert_equal(append(0U, 10U), LOG_OK, "C, one short block");
+    zassert_equal(log_store_stop(&g_store, 0U), LOG_OK, "stop");
+
+    /* Stale blocks of A (session 1) are still there beyond C: none of
+     * them can be taken for session 3. */
+    zassert_equal(check_block(2U, &hdr), LOG_OK, "stale A block 2");
+    zassert_equal(hdr.session_id, 1U, "belongs to A");
+
+    /* Index lost: the header scan finds C only. */
+    (void)memset(g_mem, 0xFF, LOG_INDEX_SECTORS * LOG_BLOCK_SIZE);
+    reboot();
+    zassert_equal(log_store_session_count(&g_store), 1U, "only C");
+    zassert_equal(log_store_session_at(&g_store, 0U)->session_id, 3U, "C");
+    zassert_equal(log_store_session_at(&g_store, 0U)->block_count, 1U,
+                  "C has one block");
+    zassert_equal(start(0U), 4U, "next after rebuild");
+    zassert_equal(log_store_stop(&g_store, 0U), LOG_OK, "stop");
+
+    /* An explicit ID (Start all) moves the counter on. */
+    {
+        log_start_t s = { .session_id = 1000U, .rate_hz = 3200U,
+                          .lsb_per_g = 1024U };
+        uint32_t    id;
+
+        zassert_equal(log_store_start(&g_store, &s, &id), LOG_OK, "1000");
+        zassert_equal(log_store_stop(&g_store, 0U), LOG_OK, "stop");
+    }
+    zassert_equal(log_store_erase_all(&g_store), LOG_OK, "erase all");
+    zassert_equal(start(0U), 1001U, "after 1000");
     zassert_equal(log_store_stop(&g_store, 0U), LOG_OK, "stop");
 }

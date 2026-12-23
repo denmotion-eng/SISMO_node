@@ -10,6 +10,8 @@ target_include_directories(app PRIVATE
     src/protocol
     src/dsp
     src/sampling
+    src/recorder
+    src/timesync
     lib/adxl313
 )
 
@@ -25,6 +27,10 @@ target_sources(app PRIVATE
     src/dsp/dsp_spectrum.c
     src/sampling/sampling.c
     src/sampling/ts_capture.c
+    src/log/log_flash_zephyr.c
+    src/recorder/recorder.c
+    src/timesync/timebase.c
+    src/bench_shell.c
     # ADXL313: driver core + Zephyr port only. adxl313_port_xspi.* and
     # main_probe.* are Vitis references and are not built.
     lib/adxl313/adxl313.c

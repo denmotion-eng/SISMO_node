@@ -7,8 +7,8 @@
  * Switching to the final module means writing a new overlay, not
  * changing the sources.
  *
- * Log flash: the DK's onboard MX25R64 on QSPI (node mx25r64), already
- * described by the board files; used from step 6.
+ * Log flash: the DK's onboard MX25R64 on QSPI (node mx25r64, described by
+ * the board files); partition sismo_log below (step 6).
  */
 
 #include <zephyr/dt-bindings/gpio/arduino-header-r3.h>
@@ -51,5 +51,21 @@
 		reg = <0x48>;
 		/* Kept in shutdown; each reading triggers one conversion. */
 		shutdown-mode;
+	};
+};
+
+/* Flash log (step 6): the whole onboard MX25R64, 8 MB, on QSPI. Must start
+ * on a 64 KB boundary (RD-2). If MCUboot later puts its secondary slot on
+ * this chip (step 10), the log partition shrinks. */
+&mx25r64 {
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		sismo_log: partition@0 {
+			label = "sismo_log";
+			reg = <0x00000000 DT_SIZE_M(8)>;
+		};
 	};
 };

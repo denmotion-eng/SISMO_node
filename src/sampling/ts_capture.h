@@ -44,6 +44,13 @@ uint32_t ts_capture_edge(void);
 /** Current timer value (software capture on a second channel). */
 uint32_t ts_capture_now(void);
 
+/**
+ * Time reference taken at init: a timer value and the system uptime (us)
+ * at the same moment, to express edge times as microseconds since boot.
+ * The two are read back to back, a few microseconds apart.
+ */
+void ts_capture_ref(uint32_t *timer, int64_t *uptime_us);
+
 #ifdef __cplusplus
 }
 #endif

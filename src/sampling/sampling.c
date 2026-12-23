@@ -25,6 +25,7 @@
 #include "adxl313.h"
 #include "adxl313_port_zephyr.h"
 #include "sampling.h"
+#include "timebase.h"
 #include "ts_capture.h"
 
 LOG_MODULE_REGISTER(sampling, LOG_LEVEL_INF);
@@ -52,6 +53,9 @@ LOG_MODULE_REGISTER(sampling, LOG_LEVEL_INF);
  * edge would otherwise stop the stream (INT1 stays high). */
 #define SAMPLING_EDGE_TIMEOUT_MS (50U)
 
+#define SAMPLING_NS_PER_US      (1000LL)
+#define SAMPLING_NS_PER_S       (1000000000LL)
+
 typedef struct
 {
     uint32_t t_hf;  /**< HFXO timer at the edge (hardware capture) */
@@ -68,7 +72,7 @@ static const struct gpio_dt_spec s_int1 =
     GPIO_DT_SPEC_GET(ACCEL_NODE, int1_gpios);
 
 K_MSGQ_DEFINE(s_edge_q, sizeof(edge_msg_t), SAMPLING_QUEUE_DEPTH, 4);
-K_THREAD_STACK_DEFINE(s_stack, SAMPLING_STACK_SIZE);
+static K_THREAD_STACK_DEFINE(s_samp_stack, SAMPLING_STACK_SIZE);
 static struct k_thread   s_thread;
 
 static struct k_spinlock s_stats_lock;
@@ -76,6 +80,12 @@ static sampling_stats_t  s_stats;
 static uint32_t          s_queue_drops;  /* written in ISR only */
 
 static adxl313_raw_t     s_fifo_buf[ADXL313_FIFO_MAX_ENTRIES];
+static adxl313_raw_t     s_last;
+static sampling_sink_t   s_sink;
+static uint16_t          s_rate_hz = 3200U;
+static uint8_t           s_range;
+static uint32_t          s_timer0;  /* timer value at the time reference */
+static int64_t           s_up0_us;  /* uptime at that moment, us         */
 
 /* ---- Private helpers --------------------------------------------------- */
 
@@ -94,14 +104,74 @@ static void prv_int1_handler(void *user)
     }
 }
 
-/* Drain the FIFO until INT1 is low. Returns samples read, or -1. */
-static int32_t prv_drain(uint8_t *max_entries, uint32_t *redrains)
+/* Sample period in ns: measured as soon as two clean edges exist, the
+ * nominal rate before. The ADXL313 runs about 3 % fast (step 5). */
+static int64_t prv_period_ns(void)
+{
+    int64_t t;
+
+    if ((s_stats.rate_samples > 0U) && (s_stats.rate_span_us > 0U))
+    {
+        t = (int64_t)((s_stats.rate_span_us * SAMPLING_NS_PER_US) /
+                      s_stats.rate_samples);
+    }
+    else
+    {
+        t = SAMPLING_NS_PER_S / (int64_t)s_rate_hz;
+    }
+    return t;
+}
+
+/* Hand n samples to the sink, in chunks, first sample at *t_ns. */
+static void prv_emit(const adxl313_raw_t *buf, uint32_t n, int64_t *t_ns,
+                     int64_t period_ns, uint32_t *lost)
+{
+    sampling_chunk_t chunk;
+    sampling_sink_t  sink = s_sink;
+    uint32_t         done = 0U;
+    uint32_t         m;
+
+    while (done < n)
+    {
+        m = n - done;
+        if (m > SAMPLING_CHUNK_MAX)
+        {
+            m = SAMPLING_CHUNK_MAX;
+        }
+        if (sink != NULL)
+        {
+            chunk.t_first_us  = timebase_from_local(*t_ns / SAMPLING_NS_PER_US,
+                                                    &chunk.synced);
+            chunk.lost_before = *lost;
+            chunk.period_ns   = (uint32_t)period_ns;
+            chunk.n           = (uint16_t)m;
+            (void)memcpy(chunk.s, &buf[done], (size_t)m * sizeof(buf[0]));
+            sink(&chunk);
+        }
+        *lost  = 0U;
+        *t_ns += (int64_t)m * period_ns;
+        done  += m;
+    }
+}
+
+/*
+ * Drain the FIFO until INT1 is low, emitting each pass. *t_ns is the time
+ * of the first sample to be read; on return, of the next one.
+ * *t_end is the timer just before the last INT1 check: INT1 was low then,
+ * so any edge captured earlier was consumed by this drain (an edge can
+ * occur mid-read when a new sample lifts the FIFO back to the watermark).
+ * Returns samples read, or -1 on a bus error.
+ */
+static int32_t prv_drain(uint8_t *max_entries, uint32_t *redrains,
+                         int64_t *t_ns, uint32_t *lost, bool emit,
+                         uint32_t *t_end)
 {
     adxl313_status_t st;
     uint8_t          entries = 0U;
     size_t           n       = 0U;
     uint32_t         total   = 0U;
     uint32_t         pass    = 0U;
+    int64_t          period  = prv_period_ns();
 
     do
     {
@@ -119,20 +189,30 @@ static int32_t prv_drain(uint8_t *max_entries, uint32_t *redrains)
         {
             return -1;
         }
+        if (emit)
+        {
+            prv_emit(s_fifo_buf, (uint32_t)n, t_ns, period, lost);
+        }
+        if (n > 0U)
+        {
+            s_last = s_fifo_buf[n - 1U];
+        }
         total += (uint32_t)n;
         if (pass > 0U)
         {
             (*redrains)++;
         }
         pass++;
+        *t_end = ts_capture_now();
     } while ((adxl313_port_zephyr_int1_get(&s_port) == 1) && (pass < 4U));
 
-    if (n > 0U)
-    {
-        s_fifo_buf[0] = s_fifo_buf[n - 1U];  /* keep the newest sample */
-    }
-
     return (int32_t)total;
+}
+
+/* Timer value to local ns since boot, extended past the 32-bit wrap. */
+static int64_t prv_local_ns(uint64_t hf_ext_us)
+{
+    return (s_up0_us + (int64_t)hf_ext_us) * SAMPLING_NS_PER_US;
 }
 
 static void prv_thread(void *p1, void *p2, void *p3)
@@ -141,13 +221,26 @@ static void prv_thread(void *p1, void *p2, void *p3)
     edge_msg_t   prev     = { 0U, 0U };
     bool         primed   = false;
     bool         have_ref = false;
+    bool         have_next = false;
     uint64_t     span_hf  = 0U;
     uint64_t     span_lf  = 0U;
+    uint64_t     hf_ext   = 0U;   /* edge time, us since the timer ref  */
+    int64_t      t_ns     = 0;    /* time of the next sample to read    */
+    int64_t      next_ns  = 0;    /* predicted from the previous drain  */
+    int64_t      period;
+    int64_t      diff;
+    uint32_t     lost     = 0U;
+    uint32_t     lost_now = 0U;
+    bool         have_diff = false;
+    int32_t      diff_us;
     uint8_t      src      = 0U;
     uint8_t      max_ent  = 0U;
     uint32_t     redrains = 0U;
     int32_t      got;
     bool         is_edge;
+    bool         stale    = false;
+    bool         have_end = false;
+    uint32_t     drain_end = 0U;  /* timer at the last INT1-low check  */
     k_spinlock_key_t key;
 
     (void)p1;
@@ -158,6 +251,17 @@ static void prv_thread(void *p1, void *p2, void *p3)
     {
         is_edge = (k_msgq_get(&s_edge_q, &msg,
                               K_MSEC(SAMPLING_EDGE_TIMEOUT_MS)) == 0);
+        stale = false;
+        if (is_edge && have_end && ((int32_t)(msg.t_hf - drain_end) < 0))
+        {
+            /* Edge during the previous drain, already consumed: not a
+             * watermark time. Drain only if INT1 is high again. */
+            stale   = true;
+            is_edge = false;
+            key = k_spin_lock(&s_stats_lock);
+            s_stats.stale_edges++;
+            k_spin_unlock(&s_stats_lock, key);
+        }
         if (!is_edge && (adxl313_port_zephyr_int1_get(&s_port) != 1))
         {
             continue;  /* idle, nothing pending */
@@ -171,12 +275,59 @@ static void prv_thread(void *p1, void *p2, void *p3)
             continue;
         }
 
-        got = prv_drain(&max_ent, &redrains);
+        /* Time of the first sample this drain will read. */
+        period = prv_period_ns();
+        if (is_edge)
+        {
+            hf_ext = primed ? (hf_ext + (uint32_t)(msg.t_hf - prev.t_hf)) :
+                              (uint64_t)(uint32_t)(msg.t_hf - s_timer0);
+        }
+        if (is_edge && ((src & ADXL313_INT_OVERRUN) == 0U))
+        {
+            /* At the edge the FIFO holds exactly `watermark` samples; the
+             * newest arrived at the edge. */
+            t_ns = prv_local_ns(hf_ext) -
+                   ((int64_t)(SAMPLING_WATERMARK - 1U) * period);
+        }
+        else if (is_edge)
+        {
+            /* Overrun: the FIFO is full of the newest 32 samples, the last
+             * one about now. */
+            t_ns = prv_local_ns(hf_ext +
+                                (uint32_t)(ts_capture_now() - msg.t_hf)) -
+                   ((int64_t)(ADXL313_FIFO_DEPTH - 1U) * period);
+        }
+        else
+        {
+            t_ns = next_ns;  /* missed edge: continue the previous drain */
+        }
+
+        /* Samples missing between the previous drain and this one. */
+        lost      = 0U;
+        have_diff = false;
+        if (have_next && have_ref)
+        {
+            diff      = t_ns - next_ns;
+            have_diff = true;
+            if ((((src & ADXL313_INT_OVERRUN) != 0U) && (diff > (period / 2))) ||
+                (diff > ((3 * period) / 2)))
+            {
+                lost = (uint32_t)((diff + (period / 2)) / period);
+            }
+        }
+
+        lost_now = lost;  /* prv_emit() clears lost once it is passed on */
+        got = prv_drain(&max_ent, &redrains, &t_ns, &lost, primed,
+                        &drain_end);
+        have_end = (got >= 0);
+        next_ns   = t_ns;
+        have_next = primed;
 
         key = k_spin_lock(&s_stats_lock);
         if (got < 0)
         {
             s_stats.bus_errors++;
+            have_next = false;
         }
         else if (!primed)
         {
@@ -201,27 +352,48 @@ static void prv_thread(void *p1, void *p2, void *p3)
                     max_ent  = 0U;  /* start-up fill does not count */
                     redrains = 0U;
                 }
-                prev = msg;
                 s_stats.edges++;
             }
-            else
+            else if (!stale)
             {
                 /* INT1 high with no edge: a missed edge. */
                 s_stats.missed_edges++;
+            }
+            else
+            {
+                /* Stale edge with INT1 high: its real edge is queued. */
             }
 
             if (have_ref)
             {
                 s_stats.samples += (uint64_t)(uint32_t)got;
+                s_stats.lost    += lost_now;
+                if (lost_now > 0U)
+                {
+                    s_stats.lost_events++;
+                }
+                if (have_diff)
+                {
+                    diff_us = (int32_t)(diff / SAMPLING_NS_PER_US);
+                    if ((s_stats.edges <= 2U) || (diff_us < s_stats.diff_min_us))
+                    {
+                        s_stats.diff_min_us = diff_us;
+                    }
+                    if ((s_stats.edges <= 2U) || (diff_us > s_stats.diff_max_us))
+                    {
+                        s_stats.diff_max_us = diff_us;
+                    }
+                }
                 if ((src & ADXL313_INT_OVERRUN) != 0U)
                 {
                     s_stats.overruns++;
                 }
-                if (got > 0)
-                {
-                    s_stats.last = s_fifo_buf[0];
-                }
+                s_stats.last = s_last;
             }
+        }
+        if (is_edge)
+        {
+            prev = msg;
         }
         s_stats.max_entries = (uint32_t)max_ent;
         s_stats.redrains   += redrains;
@@ -255,6 +427,8 @@ int32_t sampling_start(adxl313_odr_t odr, adxl313_range_t range)
     {
         return -EINVAL;
     }
+    s_rate_hz = (odr == ADXL313_ODR_3200HZ) ? 3200U : 1600U;
+    s_range   = (uint8_t)range;
 
     rc = adxl313_port_zephyr_init(&s_port, &s_spi, &s_int1);
     if (rc != 0)
@@ -287,7 +461,7 @@ int32_t sampling_start(adxl313_odr_t odr, adxl313_range_t range)
         return -EIO;
     }
 
-    k_thread_create(&s_thread, s_stack, K_THREAD_STACK_SIZEOF(s_stack),
+    k_thread_create(&s_thread, s_samp_stack, K_THREAD_STACK_SIZEOF(s_samp_stack),
                     prv_thread, NULL, NULL, NULL, SAMPLING_PRIORITY, 0,
                     K_NO_WAIT);
     (void)k_thread_name_set(&s_thread, "sampling");
@@ -301,6 +475,10 @@ int32_t sampling_start(adxl313_odr_t odr, adxl313_range_t range)
         if (rc != 0)
         {
             LOG_ERR("timestamp init failed (%d)", rc);
+        }
+        else
+        {
+            ts_capture_ref(&s_timer0, &s_up0_us);
         }
     }
     else
@@ -342,4 +520,24 @@ void sampling_stats_get(sampling_stats_t *stats)
 int32_t sampling_raw_to_mg(const adxl313_raw_t *raw, adxl313_mg_t *mg)
 {
     return (adxl313_raw_to_mg(&s_dev, raw, mg) == ADXL313_OK) ? 0 : -EINVAL;
+}
+
+void sampling_set_sink(sampling_sink_t sink)
+{
+    s_sink = sink;
+}
+
+uint16_t sampling_rate_hz(void)
+{
+    return s_rate_hz;
+}
+
+uint8_t sampling_range(void)
+{
+    return s_range;
+}
+
+uint16_t sampling_lsb_per_g(void)
+{
+    return s_dev.lsb_per_g;
 }

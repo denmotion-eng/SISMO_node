@@ -13,6 +13,11 @@
 #define LOG_HEADER_PAGE     (256U)
 #define LOG_US_PER_S        (1000000LL)
 
+/* RD-2: one 64 KB block erase covers 16 log blocks. */
+#define LOG_BIG_ERASE_BLOCKS (16U)
+/* Blank check reads this many bytes at a time (on the stack). */
+#define LOG_BLANK_CHUNK      (256U)
+
 /* ---- Private helpers --------------------------------------------------- */
 
 static uint32_t prv_block_ofs(uint32_t block)
@@ -20,22 +25,46 @@ static uint32_t prv_block_ofs(uint32_t block)
     return (LOG_FIRST_LOG_BLOCK + block) * (uint32_t)LOG_BLOCK_SIZE;
 }
 
-static log_status_t prv_erase_block(const log_store_t *st, uint32_t block)
+/* Blank check of n blocks from `block`, in small reads: the block buffer
+ * may hold the block being built. */
+static log_status_t prv_blocks_blank(const log_store_t *st, uint32_t block,
+                                     uint32_t n, bool *blank)
 {
-    log_status_t rc = LOG_OK;
+    uint8_t      chunk[LOG_BLANK_CHUNK];
+    uint32_t     ofs = prv_block_ofs(block);
+    uint32_t     end = ofs + (n * (uint32_t)LOG_BLOCK_SIZE);
+    log_status_t rc  = LOG_OK;
 
-    if (st->flash->erase(st->flash->ctx, prv_block_ofs(block),
-                         (size_t)LOG_BLOCK_SIZE) != 0)
+    *blank = true;
+    while ((ofs < end) && *blank && (rc == LOG_OK))
     {
-        rc = LOG_ERR_FLASH;
+        if (st->flash->read(st->flash->ctx, ofs, chunk, sizeof(chunk)) != 0)
+        {
+            rc = LOG_ERR_FLASH;
+        }
+        else
+        {
+            *blank = log_is_erased(chunk, sizeof(chunk));
+            ofs   += (uint32_t)sizeof(chunk);
+        }
     }
     return rc;
 }
 
-/* Make every block up to and including `block` erased. */
-static log_status_t prv_ensure_erased(log_store_t *st, uint32_t block)
+/*
+ * Make every block up to and including `block` erased (RD-2):
+ * - a block (or 64 KB group) that already reads blank is not erased;
+ * - with allow_big, a 64 KB-aligned group of 16 blocks that lies wholly in
+ *   the range is erased with one 64 KB block erase. The recording path
+ *   passes false, so it never waits for a 64 KB erase.
+ */
+static log_status_t prv_ensure_erased(log_store_t *st, uint32_t block,
+                                      bool allow_big)
 {
-    log_status_t rc = LOG_OK;
+    uint32_t     b;
+    uint32_t     n;
+    bool         blank = false;
+    log_status_t rc    = LOG_OK;
 
     if (st->erased_end < st->wp)
     {
@@ -43,10 +72,43 @@ static log_status_t prv_ensure_erased(log_store_t *st, uint32_t block)
     }
     while ((st->erased_end <= block) && (rc == LOG_OK))
     {
-        rc = prv_erase_block(st, st->erased_end);
+        b = st->erased_end;
+        n = 1U;
+        if (allow_big &&
+            (((LOG_FIRST_LOG_BLOCK + b) % LOG_BIG_ERASE_BLOCKS) == 0U) &&
+            ((block - b) >= (LOG_BIG_ERASE_BLOCKS - 1U)))
+        {
+            n = LOG_BIG_ERASE_BLOCKS;
+        }
+
+        rc = prv_blocks_blank(st, b, n, &blank);
+        if ((rc == LOG_OK) && blank)
+        {
+            st->stats.skipped += n;
+        }
+        else if (rc == LOG_OK)
+        {
+            if (st->flash->erase(st->flash->ctx, prv_block_ofs(b),
+                                 (size_t)n * (size_t)LOG_BLOCK_SIZE) != 0)
+            {
+                rc = LOG_ERR_FLASH;
+            }
+            else if (n == 1U)
+            {
+                st->stats.erased_4k++;
+            }
+            else
+            {
+                st->stats.erased_64k++;
+            }
+        }
+        else
+        {
+            /* flash error: returned below */
+        }
         if (rc == LOG_OK)
         {
-            st->erased_end++;
+            st->erased_end += n;
         }
     }
     return rc;
@@ -71,10 +133,10 @@ static log_status_t prv_write_block(log_store_t *st, uint16_t extra_flags)
 
     /* Keep the block after the last written one erased, so a header scan
      * always ends there. */
-    rc = prv_ensure_erased(st, st->wp);
+    rc = prv_ensure_erased(st, st->wp, false);
     if ((rc == LOG_OK) && ((st->wp + 1U) < st->log_blocks))
     {
-        rc = prv_ensure_erased(st, st->wp + 1U);
+        rc = prv_ensure_erased(st, st->wp + 1U, false);
     }
 
     if (rc == LOG_OK)
@@ -352,7 +414,7 @@ log_status_t log_store_start(log_store_t *st, const log_start_t *start,
     id = start->session_id;
     if (id == 0U)
     {
-        id = log_index_max_id(&st->index) + 1U;
+        id = log_index_next_id(&st->index);  /* RD-3 */
         if (id == 0U)
         {
             return LOG_ERR_PARAM;  /* ID space exhausted */
@@ -512,12 +574,17 @@ log_status_t log_store_prepare(log_store_t *st, uint32_t n)
     }
     if ((n > 0U) && (st->wp < st->log_blocks))
     {
-        target = st->wp + n;
+        /* Round up to the end of a 64 KB group: callers that step a few
+         * blocks at a time then stay on the group grid (RD-2). */
+        target = LOG_FIRST_LOG_BLOCK + st->wp + n;
+        target = ((target + (LOG_BIG_ERASE_BLOCKS - 1U)) /
+                  LOG_BIG_ERASE_BLOCKS) * LOG_BIG_ERASE_BLOCKS;
+        target -= LOG_FIRST_LOG_BLOCK;
         if (target > st->log_blocks)
         {
             target = st->log_blocks;
         }
-        rc = prv_ensure_erased(st, target - 1U);
+        rc = prv_ensure_erased(st, target - 1U, true);
     }
     return rc;
 }
@@ -573,7 +640,7 @@ log_status_t log_store_erase_all(log_store_t *st)
     {
         st->wp         = 0U;
         st->erased_end = 0U;
-        rc = prv_ensure_erased(st, 0U);
+        rc = prv_ensure_erased(st, 0U, false);
     }
     return rc;
 }

@@ -115,7 +115,9 @@ using `lsb_per_g`. Raw counts are lossless and need no float on the node.
   - **Start all** (from the ZUBoard) carries the ID, so the 4 nodes use the
     same one. Proposal: the UTC start time in seconds, which also matches
     how SISMO_web names its JSONL sessions (**D-2**).
-  - A local **Start** without an ID uses the highest ID in the index + 1.
+  - A local **Start** without an ID uses the index's next session ID
+    (section 5.1): the larger of its counter and the highest ID + 1. IDs
+    are never reused, also after Erase all (RD-3).
   - An ID already present on the node is refused.
 - Sample rate and range are fixed for a session. They are still repeated in
   every block, so the log stays self-describing.
@@ -125,18 +127,31 @@ using `lsb_per_g`. Raw counts are lossless and need no float on the node.
 Two 4 KB sectors (partition blocks 0 and 1), used in turn. The sector with
 the highest valid `generation` is the current one.
 
-### 5.1 Sector header (16 bytes)
+### 5.1 Sector header (32 bytes)
 
 | Offset | Size | Type | Field | Notes |
 | --- | --- | --- | --- | --- |
 | 0 | 4 | u32 | `magic` | 0x48444953: bytes `S I D H` |
 | 4 | 1 | u8 | `version` | 1 |
 | 5 | 3 | — | reserved | 0 |
-| 8 | 4 | u32 | `generation` | Incremented at each compaction |
-| 12 | 4 | u32 | `crc32` | Over bytes 0–11 |
+| 8 | 4 | u32 | `generation` | Incremented at each rewrite (compaction, Erase all, repair) |
+| 12 | 4 | u32 | `next_session_id` | Never decreases (RD-3); see below |
+| 16 | 12 | — | reserved | 0 |
+| 28 | 4 | u32 | `crc32` | Over bytes 0–27 |
 
-There are 63 record slots of 64 bytes from offset 16 (16 + 63 × 64 = 4048).
+There are 63 record slots of 64 bytes from offset 32 (32 + 63 × 64 = 4064).
 An empty slot reads all 0xFF.
+
+`next_session_id` (RD-3):
+
+- Each rewrite stores the larger of the old value and every ID the index
+  held + 1. Erase all therefore carries it over to the new, empty index.
+- A local Start uses the larger of `next_session_id` and the highest ID in
+  the index + 1.
+- A new session then never shares its ID with stale blocks left beyond the
+  write pointer.
+- The header grew from 16 to 32 bytes in step 6, before any node was
+  deployed, so the version stays 1.
 
 ### 5.2 Session record (64 bytes)
 
@@ -183,10 +198,23 @@ wins. Old data is erased only after the new copy is complete.
    block 0 if the index is empty.
 2. The node always keeps the blocks ahead of the write pointer erased, at
    least one and normally several. Erasing happens in the flash thread, never
-   in the sampling path. RAM buffering must cover the worst-case erase time:
+   in the sampling path (RD-2):
+   - A block that already reads blank (all 0xFF) is not erased again.
+   - While idle, the node erases ahead with 64 KB block erases (16 log
+     blocks) where the group is 64 KB-aligned, so a recording rarely
+     erases at all.
+   - While recording, only the next block or two are erased, one 4 KB
+     sector at a time.
+
+   RAM buffering must cover the worst-case erase time:
    - W25Q512JV sector erase: 45 ms typical, 400 ms maximum.
    - 400 ms is about 2 blocks at 3200 Hz, so a 4-block (16 KB) RAM ring is
-     the minimum. Measure in step 6.
+     the minimum.
+   - Measured in step 6 on the MX25R64 (section 8): 4 KB erase up to 95 ms,
+     64 KB erase up to 841 ms. Start waits for a running idle erase, so
+     only write-path work fills the queue: 400 ms worst case from the
+     datasheet. The chunk queue holds 2.5 s (86 KB) for now. Measure again
+     on the W25Q512JV.
 3. A block is built completely in RAM, then programmed. Payload pages go
    first and the header page (magic and CRC) last, so a block cut by power
    loss never looks valid. A full block is programmed when the next sample
@@ -207,7 +235,8 @@ wins. Old data is erased only after the new copy is complete.
      of the previous live session.
    - Otherwise the space is freed only by Erase all (**D-3**).
 7. **Erase all**:
-   - Write an empty index sector with `generation + 1`.
+   - Write an empty index sector with `generation + 1`, carrying
+     `next_session_id` over (RD-3).
    - Then erase log block 0.
    - The rest is erased lazily ahead of the write pointer. Stale blocks
      beyond the write pointer are never reached by the scan (section 7).
@@ -222,8 +251,10 @@ At boot:
      has a valid magic and CRC, the same `session_id`, and the expected `seq`;
    - program the end part with the counts found and `end_flags` bit 0
      (recovered).
-3. Erase the block at the write pointer before using it. It may hold a
-   half-programmed block.
+3. Erase the block at the write pointer before using it, unless it reads
+   blank. A half-programmed block never reads blank.
+   - Limit: an erase cut by power loss can leave cells that read 0xFF but
+     are weak. The CRC of every block still catches a bad write.
 
 If both index sectors are invalid, the log is rebuilt by scanning from log
 block 0 until the first block that is erased or fails its CRC:
@@ -239,13 +270,46 @@ reports gaps (`GAP` flag, `sample_index` jumps) instead of hiding them.
 
 ## 8. Numbers
 
-- 20 min at 3200 Hz:
-  - 3 840 000 samples → 5 681 blocks → 23.3 MB (22.2 MiB).
-  - Write rate: 4.7 blocks/s, so one 4 KB erase plus 16 page programs every
-    211 ms.
+676 samples per block.
+
+- 20 min at 3200 Hz nominal: 3 840 000 samples → 5 681 blocks → 23.3 MB
+  (22.2 MiB). At the measured 3299.5 Hz (step 5–6, the ADXL313 runs about
+  3 % fast): 3 959 400 samples → 5 858 blocks → 24.0 MB.
+- Write rate at 3299.5 Hz: 4.9 blocks/s, one block every 205 ms.
+- DK log partition (MX25R64, 8 MB, 2044 log blocks): 6.98 min at 3299.5 Hz
+  (7.2 min at 3200 Hz nominal).
+
+Measured on the DK (MX25R6435F, QSPI 8 MHz, 2026-12-22), against the
+datasheet (`docs/datasheets/`, rev 1.6, ultra-low-power mode, 25 °C typical).
+The Zephyr driver leaves the chip in ultra-low-power mode (no
+high-performance mode support) and polls erases every 10 ms:
+
+| Operation | Measured typical | Measured range | Datasheet typ / max | Note |
+| --- | --- | --- | --- | --- |
+| Erase 4 KB, sector holding log data | 69 ms | 63–95 ms | 58 / 240 ms | 42–51 ms if the sector was all zeros: benches must erase real data |
+| Erase 64 KB, block holding log data | 788 ms | 738–841 ms | 0.8 / 3.5 s | 83 KB/s, against 59 KB/s for 4 KB erases |
+| Program one block (4 KB, 16 pages) of log data | 30 ms | up to 57 ms | 16 × 3.2 / 16 × 10 ms = 51 / 160 ms | Bytes 0xFF program nothing; all-zero blocks take 90 ms |
+| Read | 1.1 MB/s | | | Blank check of the whole 8 MB: 11.5 s at boot |
+| Erase ahead of the full 8 MB | 101 s | | | 127 × 64 KB + 14 × 4 KB, against about 141 s in 4 KB erases |
+| Recovery scan at boot | 0.41 s | | | 99-block session left open by a reset |
+
+High-performance mode would cut page program to 0.85 / 4 ms and sector
+erase to 40 ms typical; not needed at 15 % flash busy time.
+
+While recording, the flash thread is busy about 15 % of the time (30 ms per
+205 ms block). With erase ahead done, nothing is erased while recording.
+Start waits for a running erase-ahead step (same lock, at most one 64 KB
+erase: 0.8 s typical, 3.5 s datasheet maximum), so an idle erase never
+backs up the chunk queue.
+
 - RAM:
   - one block being built, 4 KB;
-  - the ring buffer of section 6, rule 2, 16 KB or more;
+  - the chunk queue of section 6, rule 2: 512 chunks of 16 samples, 2.5 s,
+    86 KB. Highest use measured: 27 chunks in a 4.7 min recording.
+    Worst case from the datasheet while recording: one 4 KB erase (240 ms,
+    only if erase ahead has not finished) plus one block program (160 ms),
+    400 ms, about 83 chunks. The queue could shrink to 128 chunks (0.6 s,
+    21 KB); kept at 512 until the W25Q512JV is measured;
   - one block of read buffer for downloads, 4 KB.
 
 ## 9. Decisions (accepted 2026-12-19)
@@ -253,7 +317,7 @@ reports gaps (`GAP` flag, `sample_index` jumps) instead of hiding them.
 | # | Question | Decision |
 | --- | --- | --- |
 | D-1 | Time base of `t0_us` when synced | µs since Unix epoch, UTC, from the central (matches the SISMO_web contract). Unsynced: µs since boot, flag clear |
-| D-2 | Who picks the session ID | ZUBoard, via Start all: UTC start time in seconds. Local Start: highest + 1 |
+| D-2 | Who picks the session ID | ZUBoard, via Start all: UTC start time in seconds. Local Start: highest + 1, replaced by `next_session_id` (RD-3, section 5.1) |
 | D-3 | Linear log, logical session delete | Accept: space comes back with Erase all (or when the newest session is deleted). A circular log would reuse holes but makes recovery by scan much harder |
 | D-4 | Raw counts in flash, mg on the PC | Accept: lossless, cheap on the node; `lsb_per_g` in every block |
 | D-5 | Range fixed per session | Refuse range changes while recording, like the rate, so one session has one scale |

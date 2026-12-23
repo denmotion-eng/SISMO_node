@@ -30,7 +30,10 @@ typedef struct
     /** Program len bytes at offset. Return 0 on success. */
     int32_t (*program)(void *ctx, uint32_t offset, const uint8_t *buf,
                        size_t len);
-    /** Erase len bytes at offset; both multiples of 4096. Return 0 on success. */
+    /** Erase len bytes at offset; both multiples of 4096. The log also asks
+     *  for 65536 bytes at 65536-aligned offsets (RD-2): the backend should
+     *  use a 64 KB block erase there, so the partition should start on a
+     *  64 KB boundary. Return 0 on success. */
     int32_t (*erase)(void *ctx, uint32_t offset, size_t len);
     void     *ctx;
     uint32_t  size;  /**< Partition size in bytes, a multiple of 4096 */

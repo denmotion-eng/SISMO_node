@@ -38,10 +38,19 @@ typedef struct
     char     name[LOG_SESSION_NAME_LEN];
 } log_start_t;
 
+/** Erase-ahead counters (RD-2), since init. */
+typedef struct
+{
+    uint32_t erased_4k;   /**< 4 KB sector erases                     */
+    uint32_t erased_64k;  /**< 64 KB block erases                     */
+    uint32_t skipped;     /**< Blocks found blank, not erased         */
+} log_erase_stats_t;
+
 typedef struct
 {
     const log_flash_t *flash;
     log_index_t        index;
+    log_erase_stats_t  stats;
     uint32_t           log_blocks;   /**< Number of log blocks              */
     uint32_t           wp;           /**< Write pointer (log block number)  */
     uint32_t           erased_end;   /**< Blocks [wp, erased_end) erased    */
@@ -91,7 +100,14 @@ log_status_t log_store_gap(log_store_t *st, uint32_t lost);
 /** Write the last block (with LOG_FLAG_SESSION_END) and close the record. */
 log_status_t log_store_stop(log_store_t *st, uint8_t end_flags);
 
-/** Erase ahead: make up to n blocks after the write pointer erased. */
+/**
+ * Erase ahead (RD-2): make at least the n blocks from the write pointer
+ * erased, rounded up to the end of their 64 KB group (so callers stepping
+ * a few blocks at a time stay on the group grid).
+ * Blocks that already read blank are skipped; 64 KB-aligned groups of 16
+ * blocks are erased with one block erase. Call it while idle, so that a
+ * recording rarely erases at all.
+ */
 log_status_t log_store_prepare(log_store_t *st, uint32_t n);
 
 /** Mark a live session deleted (not while recording). */
