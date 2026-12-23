@@ -129,6 +129,7 @@ typedef struct
     uint16_t offset;         /**< In the current block               */
     uint16_t chunk_len;
     bool     loaded;         /**< buf holds next_block               */
+    uint32_t last_ms;        /**< Uptime of the last chunk handed out */
     uint8_t  buf[LOG_BLOCK_SIZE];
 } proto_bulk_t;
 
@@ -148,6 +149,7 @@ typedef struct
 
     proto_cache_t    cache[PROTO_TRANSPORT_COUNT];
     proto_bulk_t     bulk;
+    uint32_t         bulk_stalls;   /**< Downloads cancelled by stall    */
 } proto_ctx_t;
 
 /** Initialise; cfg is the persisted configuration loaded by the caller. */
@@ -167,7 +169,8 @@ bool proto_handle(proto_ctx_t *ctx, uint8_t transport, size_t max_frame,
                   const uint8_t *frame, size_t len,
                   uint8_t *rsp, size_t rsp_cap, size_t *rsp_len);
 
-/** Periodic work: duration-limited sessions, log full. Call every ~100 ms. */
+/** Periodic work: duration-limited sessions, log full, stalled downloads
+ *  (PROTO_BULK_STALL_MS). Call every ~100 ms. */
 void proto_tick(proto_ctx_t *ctx);
 
 /**

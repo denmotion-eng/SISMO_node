@@ -54,6 +54,54 @@ nrfutil sdk-manager toolchain launch --ncs-version v3.4.3 --install-dir ~/ncs --
     -O ~/sismo-twister-out --inline-logs
 ```
 
+## PC tool (USB)
+
+`tools/sismo_dl.py` sends commands and downloads sessions over the node's
+USB serial port (protocol in [docs/protocol.md](docs/protocol.md)). On the
+DK, plug the **nRF5340 USB** connector into the PC; the tool finds the node
+by its USB IDs (or give `--port COMx`). It runs with
+[uv](https://docs.astral.sh/uv/), which installs Python, pyserial and numpy
+on first use:
+
+```powershell
+uv run tools/sismo_dl.py info                    # firmware, state, config, temperature
+uv run tools/sismo_dl.py selftest
+uv run tools/sismo_dl.py config --rate 1600 --range 4 --node 1 --wheel FL
+uv run tools/sismo_dl.py start --duration 60 --name test
+uv run tools/sismo_dl.py list
+uv run tools/sismo_dl.py download 6 --out downloads [--resample 3200]
+uv run tools/sismo_dl.py export downloads/session_6.bin   # again, offline
+```
+
+`download` checks every block's CRC (re-reads bad ones), and writes:
+
+- `session_N.bin`: the raw log blocks, as on the node's flash.
+- `session_N.csv`: `t_s,x_mg,y_mg,z_mg`. Each sample is timed by
+  interpolation between block timestamps (RD-4 amendment). With
+  `--resample HZ` the CSV is on a uniform grid instead, to line up several
+  nodes; going to a lower rate low-passes first, and grid points inside a
+  missing block are `nan`.
+- `session_N.jsonl`: the SISMO_web replay format (one `accel` message per
+  block; `--sensor`, `--epoch` when the node was not synced).
+
+It also prints the timing diagnostics: one fitted rate, how far that single
+rate would be off, the block-to-block jitter and the rate per quarter.
+
+Tool tests (no node needed):
+
+```powershell
+uv run --with pytest --with numpy --with pyserial pytest tools -q
+```
+
+USB class check on the DK (whole-flash read, abort, port closed
+mid-download, command bursts, zero-length packets). Run it after any change
+in `src/transport/usb/` and after an SDK upgrade, when the copied CDC ACM
+class (`sismo_cdc_acm.c`) must also be compared with Zephyr's:
+
+```powershell
+uv run tools/usb_class_check.py --shell COM5
+```
+
 ## Layout
 
 ```
@@ -62,5 +110,7 @@ boards/         devicetree overlays (all pins live here)
 lib/adxl313/    existing ADXL313 driver (Zephyr transport added in step 5)
 src/            application sources
 tests/          ztest suites (native_sim)
+tools/          PC tool (sismo_dl.py) and its tests
+dts/bindings/   devicetree binding for the SISMO CDC ACM class
 docs/           handoff, design docs, datasheets
 ```

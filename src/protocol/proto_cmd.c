@@ -247,10 +247,12 @@ static uint8_t prv_rec_start(proto_ctx_t *ctx, const proto_frame_t *req,
         return PROTO_ST_SENSOR_ERROR;
     }
 
-    if (duration_s > 0U)
+    /* Always set: a session stopped outside the protocol (log full in the
+     * recorder) leaves its old stop time behind. */
+    ctx->stop_at_valid = (duration_s > 0U);
+    if (ctx->stop_at_valid)
     {
-        ctx->stop_at_ms    = prv_now_ms(ctx) + (duration_s * PROTO_MS_PER_S);
-        ctx->stop_at_valid = true;
+        ctx->stop_at_ms = prv_now_ms(ctx) + (duration_s * PROTO_MS_PER_S);
     }
 
     s = log_store_session_find(ctx->store, id);
@@ -465,6 +467,7 @@ static uint8_t prv_sess_read(proto_ctx_t *ctx, uint8_t transport,
     ctx->bulk.offset     = 0U;
     ctx->bulk.chunk_len  = (uint16_t)chunk;
     ctx->bulk.loaded     = false;
+    ctx->bulk.last_ms    = prv_now_ms(ctx);
 
     le_put_u32(&out[0], count);
     le_put_u16(&out[4], (uint16_t)chunk);
@@ -947,7 +950,20 @@ bool proto_handle(proto_ctx_t *ctx, uint8_t transport, size_t max_frame,
 
 void proto_tick(proto_ctx_t *ctx)
 {
-    if ((ctx == NULL) || !ctx->store->recording)
+    if (ctx == NULL)
+    {
+        return;
+    }
+
+    /* Host stopped reading a download: cancel it so the node is free. */
+    if (ctx->bulk.active &&
+        ((prv_now_ms(ctx) - ctx->bulk.last_ms) >= PROTO_BULK_STALL_MS))
+    {
+        ctx->bulk.active = false;
+        ctx->bulk_stalls++;
+    }
+
+    if (!ctx->store->recording)
     {
         return;
     }
@@ -1039,7 +1055,8 @@ bool proto_bulk_next(proto_ctx_t *ctx, uint8_t transport, uint8_t *buf,
     le_put_u16(&p[4], b->offset);
     (void)memcpy(&p[PROTO_BULK_DATA_HDR_LEN], &b->buf[b->offset], n);
 
-    b->offset = (uint16_t)(b->offset + n);
+    b->last_ms = prv_now_ms(ctx);
+    b->offset  = (uint16_t)(b->offset + n);
     if (b->offset >= (uint16_t)LOG_BLOCK_SIZE)
     {
         b->next_block++;

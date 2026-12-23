@@ -9,6 +9,8 @@
  *
  * Log flash: the DK's onboard MX25R64 on QSPI (node mx25r64, described by
  * the board files); partition sismo_log below (step 6).
+ *
+ * Command protocol: CDC-ACM on the nRF5340 USB device (step 7).
  */
 
 #include <zephyr/dt-bindings/gpio/arduino-header-r3.h>
@@ -67,5 +69,23 @@
 			label = "sismo_log";
 			reg = <0x00000000 DT_SIZE_M(8)>;
 		};
+	};
+};
+
+/* Command protocol over USB (step 7): CDC-ACM on the nRF5340's own USB
+ * device (the DK's "nRF5340 USB" connector), framed with COBS
+ * (protocol.md 3.1). The FIFO holds two whole BULK_DATA frames. */
+&zephyr_udc0 {
+	sismo_cdc: cdc_acm_uart0 {
+		compatible = "sismo,cdc-acm-uart";
+		label = "SISMO protocol";
+		tx-fifo-size = <8704>;
+		rx-fifo-size = <1024>;
+	};
+};
+
+/ {
+	chosen {
+		sismo,proto-uart = &sismo_cdc;
 	};
 };

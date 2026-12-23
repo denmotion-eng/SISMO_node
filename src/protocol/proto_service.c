@@ -1,0 +1,495 @@
+/**
+ * @file    proto_service.c
+ * @brief   Firmware side of the command protocol (step 7).
+ *
+ * One thread runs everything protocol related, so proto_cmd needs no
+ * locking of its own:
+ * - bytes from the USB CDC-ACM transport are COBS-decoded into frames and
+ *   handled by proto_handle();
+ * - proto_tick() runs every 100 ms (duration-limited sessions);
+ * - a bulk download is pumped with proto_bulk_next() while the transmit
+ *   buffer has room for a whole encoded frame.
+ *
+ * Every call into proto_cmd holds the recorder lock: the log store is
+ * shared with the recorder's flash thread. A session started by command
+ * is opened on the store by proto_cmd; the hooks then attach the recorder
+ * (sampling_start) or detach it (sampling_stop).
+ *
+ * Configuration persists as one settings value, "sismo/cfg".
+ */
+
+#include <errno.h>
+#include <string.h>
+
+#include <zephyr/device.h>
+#include <zephyr/devicetree.h>
+#include <zephyr/drivers/flash.h>
+#include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/random/random.h>
+#include <zephyr/settings/settings.h>
+#include <zephyr/sys/reboot.h>
+#include <zephyr/sys/util.h>
+
+#include <app_version.h>
+
+
+#include "proto_frame.h"
+#include "proto_service.h"
+#include "recorder.h"
+#include "sampling.h"
+#include "temp_sensor.h"
+#include "timebase.h"
+#include "usb_transport.h"
+
+LOG_MODULE_REGISTER(proto_service, LOG_LEVEL_INF);
+
+#define PS_STACK_SIZE       (3072U)
+#define PS_PRIORITY         (K_PRIO_PREEMPT(7))   /* below the recorder */
+#define PS_TICK_MS          (100U)
+#define PS_REBOOT_DELAY_MS  (100U)
+#define PS_TX_TIMEOUT_MS    (500U)
+#define PS_SELFTEST_WAIT_MS (20U)
+
+/* USB frames: a whole log block per BULK_DATA event (protocol.md 3.1). */
+#define PS_USB_MAX_FRAME    (PROTO_MAX_FRAME_LEN)
+/* Encoded: COBS overhead, plus a leading and a trailing 0x00. */
+#define PS_ENC_MAX          (PS_USB_MAX_FRAME + (PS_USB_MAX_FRAME / 254U) + 3U)
+/* Requests are small: the largest is REC_START_ALL (34 bytes). */
+#define PS_RX_FRAME_MAX     (256U)
+
+#define PS_SETTINGS_KEY     "sismo/cfg"
+#define PS_DIE_UNAVAILABLE  (INT16_MIN)
+
+/* Expected flash JEDEC ID, from the devicetree of the log flash if given. */
+#define PS_LOG_FLASH_NODE   DT_GPARENT(DT_NODELABEL(sismo_log))
+#define PS_HAS_JEDEC        DT_NODE_HAS_PROP(PS_LOG_FLASH_NODE, jedec_id)
+
+static K_THREAD_STACK_DEFINE(s_stack, PS_STACK_SIZE);
+static struct k_thread   s_thread;
+static K_SEM_DEFINE(s_rx_sem, 0, 1);
+
+static proto_ctx_t       s_ctx;
+static proto_config_t    s_cfg_loaded;
+static bool              s_cfg_found;
+
+static proto_cobs_rx_t   s_cobs;
+static uint8_t           s_rx_enc[PS_RX_FRAME_MAX];
+static uint8_t           s_rx_frame[PS_RX_FRAME_MAX];
+static uint8_t           s_rsp[PS_USB_MAX_FRAME];
+static uint8_t           s_enc[PS_ENC_MAX];
+
+static struct k_work_delayable s_reboot_work;
+
+/* ---- Settings ---------------------------------------------------------- */
+
+static int prv_settings_set(const char *name, size_t len,
+                            settings_read_cb read_cb, void *cb_arg)
+{
+    const char *next;
+    ssize_t     rd;
+
+    if (settings_name_steq(name, "cfg", &next) && (next == NULL))
+    {
+        if (len != sizeof(s_cfg_loaded))
+        {
+            return -EINVAL;  /* older layout: keep the defaults */
+        }
+        rd = read_cb(cb_arg, &s_cfg_loaded, sizeof(s_cfg_loaded));
+        s_cfg_found = (rd == (ssize_t)sizeof(s_cfg_loaded));
+        return 0;
+    }
+    return -ENOENT;
+}
+
+SETTINGS_STATIC_HANDLER_DEFINE(sismo, "sismo", NULL, prv_settings_set, NULL,
+                               NULL);
+
+/* ---- Hooks ------------------------------------------------------------- */
+
+static uint32_t prv_uptime_ms(void *ctx)
+{
+    (void)ctx;
+    return k_uptime_get_32();
+}
+
+static uint32_t prv_random32(void *ctx)
+{
+    (void)ctx;
+    return sys_rand32_get();
+}
+
+static int64_t prv_now_us(void *ctx, bool *synced)
+{
+    (void)ctx;
+    return timebase_from_local(
+        (int64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks()), synced);
+}
+
+static int32_t prv_sampling_start(void *ctx, uint16_t rate_hz, uint8_t range)
+{
+    int32_t rc;
+
+    (void)ctx;
+    /* Normally already set by the SET_RATE / SET_RANGE save. */
+    rc = sampling_configure(rate_hz, range);
+    if (rc == 0)
+    {
+        recorder_attach();
+    }
+    return rc;
+}
+
+static void prv_sampling_stop(void *ctx)
+{
+    (void)ctx;
+    recorder_detach();
+}
+
+static int32_t prv_read_environment(void *ctx, proto_env_t *env)
+{
+    int32_t milli = 0;
+
+    (void)ctx;
+    (void)memset(env, 0, sizeof(*env));
+    /* The nRF5340 TEMP peripheral belongs to the network core: no die
+     * temperature on the application core. */
+    env->die_centi_c    = PS_DIE_UNAVAILABLE;
+    env->humidity_state = 1U;  /* SHT40 not fitted */
+    if (temp_sensor_read(&milli) == 0)
+    {
+        env->temp_source  = 1U;
+        env->temp_centi_c = (int16_t)(milli / 10);
+        return 0;
+    }
+    return -ENODEV;
+}
+
+static int32_t prv_self_test(void *ctx, proto_selftest_t *res)
+{
+    adxl313_id_t     id;
+    sampling_stats_t a;
+    sampling_stats_t b;
+    uint8_t          blk[16];
+    int32_t          milli;
+    const log_store_t *st = s_ctx.store;
+
+    (void)ctx;
+    (void)memset(res, 0, sizeof(*res));
+
+    if ((sampling_read_id(&id) != 0) ||
+        (id.devid_0 != ADXL313_DEVID_0_VAL) ||
+        (id.devid_1 != ADXL313_DEVID_1_VAL) ||
+        (id.part_id != ADXL313_PART_ID_VAL))
+    {
+        res->failed_mask |= (uint16_t)BIT(0);
+    }
+    res->adxl_devid_ad  = id.devid_0;
+    res->adxl_devid_mst = id.devid_1;
+    res->adxl_partid    = id.part_id;
+
+    /* Data flowing: samples arrive within 20 ms (64 at 3200 Hz). */
+    sampling_stats_get(&a);
+    (void)k_msleep(PS_SELFTEST_WAIT_MS);
+    sampling_stats_get(&b);
+    if ((b.samples <= a.samples) || (b.bus_errors != a.bus_errors))
+    {
+        res->failed_mask |= (uint16_t)BIT(1);
+    }
+
+#if defined(CONFIG_FLASH_JESD216_API)
+    if (flash_read_jedec_id(DEVICE_DT_GET(PS_LOG_FLASH_NODE),
+                            res->flash_jedec_id) != 0)
+    {
+        res->failed_mask |= (uint16_t)BIT(2);
+    }
+#if PS_HAS_JEDEC
+    else
+    {
+        static const uint8_t exp[] = DT_PROP(PS_LOG_FLASH_NODE, jedec_id);
+
+        if (memcmp(res->flash_jedec_id, exp, sizeof(exp)) != 0)
+        {
+            res->failed_mask |= (uint16_t)BIT(2);
+        }
+    }
+#endif
+#else
+    res->failed_mask |= (uint16_t)BIT(2);
+#endif
+
+    if ((st == NULL) || (st->flash->read(st->flash->ctx, 0U, blk,
+                                         sizeof(blk)) != 0))
+    {
+        res->failed_mask |= (uint16_t)BIT(3);
+    }
+    if (temp_sensor_read(&milli) != 0)
+    {
+        res->failed_mask |= (uint16_t)BIT(4);
+    }
+    if ((st == NULL) || !st->index.valid)
+    {
+        res->failed_mask |= (uint16_t)BIT(5);
+    }
+    res->humidity_present = 0U;
+    return 0;
+}
+
+static int32_t prv_config_save(void *ctx, const proto_config_t *cfg)
+{
+    int     rc;
+    int32_t src;
+
+    (void)ctx;
+    recorder_set_identity(cfg->node_id, cfg->wheel);
+    /* Rate and range changes are refused while recording, so the sensor
+     * can follow at once (main's rate check and the preview see it). */
+    src = sampling_configure(cfg->rate_hz, cfg->range);
+    if (src != 0)
+    {
+        LOG_ERR("sampling reconfigure failed (%d)", src);
+    }
+    rc = settings_save_one(PS_SETTINGS_KEY, cfg, sizeof(*cfg));
+    if (rc != 0)
+    {
+        LOG_ERR("settings save failed (%d)", rc);
+    }
+    return ((rc != 0) || (src != 0)) ? -EIO : 0;
+}
+
+static int32_t prv_get_time(void *ctx, proto_time_t *t)
+{
+    bool synced = false;
+
+    t->now_us             = prv_now_us(ctx, &synced);
+    t->sync_state         = synced ? 1U : 0U;
+    t->last_correction_us = 0;
+    t->ms_since_sync      = UINT32_MAX;  /* never synced (step 9) */
+    return 0;
+}
+
+static void prv_reboot_handler(struct k_work *work)
+{
+    (void)work;
+    sys_reboot(SYS_REBOOT_COLD);
+}
+
+static void prv_reboot(void *ctx)
+{
+    (void)ctx;
+    (void)k_work_schedule(&s_reboot_work, K_MSEC(PS_REBOOT_DELAY_MS));
+}
+
+/* ---- Transport --------------------------------------------------------- */
+
+static void prv_send_usb(const uint8_t *frame, size_t len)
+{
+    size_t n = 0U;
+
+    s_enc[0] = 0x00U;  /* lets a host that just opened the port resync */
+    if (proto_cobs_encode(frame, len, &s_enc[1], sizeof(s_enc) - 2U, &n) !=
+        PROTO_FRAME_OK)
+    {
+        return;
+    }
+    s_enc[n + 1U] = 0x00U;
+    if (usb_transport_write(s_enc, n + 2U, K_MSEC(PS_TX_TIMEOUT_MS)) != 0)
+    {
+        LOG_DBG("USB frame dropped (no host reading)");
+    }
+}
+
+static void prv_handle_usb_frame(size_t enc_len)
+{
+    size_t frame_len = 0U;
+    size_t rsp_len   = 0U;
+    bool   send;
+
+    if (proto_cobs_decode(s_rx_enc, enc_len, s_rx_frame, sizeof(s_rx_frame),
+                          &frame_len) != PROTO_FRAME_OK)
+    {
+        return;
+    }
+    (void)recorder_lock();
+    send = proto_handle(&s_ctx, PROTO_TRANSPORT_USB, PS_USB_MAX_FRAME,
+                        s_rx_frame, frame_len, s_rsp, sizeof(s_rsp),
+                        &rsp_len);
+    recorder_unlock();
+    if (send)
+    {
+        prv_send_usb(s_rsp, rsp_len);
+    }
+}
+
+static void prv_poll_usb(void)
+{
+    uint8_t tmp[64];
+    size_t  n;
+    size_t  i;
+    size_t  enc_len;
+
+    do
+    {
+        n = usb_transport_read(tmp, sizeof(tmp));
+        for (i = 0U; i < n; i++)
+        {
+            if (proto_cobs_rx_feed(&s_cobs, tmp[i], &enc_len))
+            {
+                prv_handle_usb_frame(enc_len);
+            }
+        }
+    } while (n > 0U);
+}
+
+/* Send the next bulk event if there is room. Returns true while a USB
+ * download is running. */
+static bool prv_pump_bulk(void)
+{
+    size_t len = 0U;
+    bool   send;
+
+    if (!s_ctx.bulk.active || (s_ctx.bulk.transport != PROTO_TRANSPORT_USB))
+    {
+        return false;
+    }
+    if (usb_transport_tx_space() < PS_ENC_MAX)
+    {
+        usb_transport_wait_tx(K_MSEC(10));
+        return true;
+    }
+
+    (void)recorder_lock();
+    send = proto_bulk_next(&s_ctx, PROTO_TRANSPORT_USB, s_rsp, sizeof(s_rsp),
+                           &len);
+    recorder_unlock();
+    if (send)
+    {
+        prv_send_usb(s_rsp, len);
+    }
+    return s_ctx.bulk.active;
+}
+
+static void prv_thread(void *p1, void *p2, void *p3)
+{
+    uint32_t last_tick = k_uptime_get_32();
+    uint32_t now;
+    uint32_t stalls;
+    bool     bulk      = false;
+
+    (void)p1;
+    (void)p2;
+    (void)p3;
+
+    for (;;)
+    {
+        (void)k_sem_take(&s_rx_sem, bulk ? K_NO_WAIT : K_MSEC(PS_TICK_MS));
+        prv_poll_usb();
+
+        now = k_uptime_get_32();
+        if ((now - last_tick) >= PS_TICK_MS)
+        {
+            last_tick = now;
+            stalls    = s_ctx.bulk_stalls;
+            (void)recorder_lock();
+            proto_tick(&s_ctx);
+            recorder_unlock();
+            if (s_ctx.bulk_stalls != stalls)
+            {
+                LOG_WRN("download cancelled: host stopped reading for %u ms",
+                        (unsigned int)PROTO_BULK_STALL_MS);
+            }
+        }
+
+        bulk = prv_pump_bulk();
+    }
+}
+
+/* ---- Public API -------------------------------------------------------- */
+
+int32_t proto_service_load_config(proto_config_t *cfg)
+{
+    int rc;
+
+    if (cfg == NULL)
+    {
+        return -EINVAL;
+    }
+    proto_config_default(cfg);
+    rc = settings_subsys_init();
+    if (rc == 0)
+    {
+        rc = settings_load_subtree("sismo");
+    }
+    if (rc != 0)
+    {
+        LOG_ERR("settings unavailable (%d): defaults", rc);
+    }
+    else if (s_cfg_found)
+    {
+        *cfg = s_cfg_loaded;
+    }
+    else
+    {
+        LOG_INF("no saved configuration: defaults");
+    }
+    s_cfg_loaded = *cfg;
+    LOG_INF("config: %u Hz, range code %u, node %u, wheel %u", cfg->rate_hz,
+            cfg->range, cfg->node_id, cfg->wheel);
+    return (int32_t)rc;
+}
+
+int32_t proto_service_start(void)
+{
+    static const char extra[] = STRINGIFY(APP_EXTRAVERSION);
+    static const char hash[]  = STRINGIFY(APP_BUILD_VERSION);
+    proto_version_t   ver;
+    proto_ops_t       ops;
+    log_store_t      *st;
+    int32_t           rc;
+
+    /* Fixed 8-byte fields, zero-padded; the git hash is cut to 8. */
+    (void)memset(&ver, 0, sizeof(ver));
+    ver.major = (uint8_t)APP_VERSION_MAJOR;
+    ver.minor = (uint8_t)APP_VERSION_MINOR;
+    ver.patch = (uint8_t)APP_PATCHLEVEL;
+    (void)memcpy(ver.extra, extra, MIN(sizeof(ver.extra), sizeof(extra) - 1U));
+    (void)memcpy(ver.git_hash, hash,
+                 MIN(sizeof(ver.git_hash), sizeof(hash) - 1U));
+
+    (void)memset(&ops, 0, sizeof(ops));
+    ops.uptime_ms        = prv_uptime_ms;
+    ops.random32         = prv_random32;
+    ops.now_us           = prv_now_us;
+    ops.sampling_start   = prv_sampling_start;
+    ops.sampling_stop    = prv_sampling_stop;
+    ops.read_environment = prv_read_environment;
+    ops.self_test        = prv_self_test;
+    ops.config_save      = prv_config_save;
+    ops.get_time         = prv_get_time;
+    ops.reboot           = prv_reboot;
+    /* sync_beacon: step 9. enter_dfu: step 10 (answers UNSUPPORTED). */
+
+    k_work_init_delayable(&s_reboot_work, prv_reboot_handler);
+    proto_cobs_rx_init(&s_cobs, s_rx_enc, sizeof(s_rx_enc));
+
+    recorder_set_identity(s_cfg_loaded.node_id, s_cfg_loaded.wheel);
+    st = recorder_lock();
+    rc = proto_init(&s_ctx, st, &ops, &s_cfg_loaded, &ver);
+    recorder_unlock();
+    if (rc != 0)
+    {
+        LOG_ERR("protocol init failed (%d)", rc);
+        return rc;
+    }
+
+    rc = usb_transport_init(&s_rx_sem);
+    if (rc != 0)
+    {
+        return rc;
+    }
+
+    k_thread_create(&s_thread, s_stack, K_THREAD_STACK_SIZEOF(s_stack),
+                    prv_thread, NULL, NULL, NULL, PS_PRIORITY, 0, K_NO_WAIT);
+    (void)k_thread_name_set(&s_thread, "protocol");
+    return 0;
+}

@@ -64,6 +64,14 @@ followed by a 0x00 delimiter.
 - Overhead: at most 1 byte per 254, plus the delimiter.
 - Maximum frame: 4200 bytes, enough for a whole 4096-byte log block in one
   `BULK_DATA` event.
+- On the DK: the "nRF5340 USB" connector (not the J-Link one). The node
+  enumerates as a USB serial port, product "SISMO node", VID 0x2FE3 /
+  PID 0x0004, with the chip's device ID as USB serial number, which tells
+  the 4 nodes apart. 0x2FE3/0x0004 are the Zephyr Project test IDs, for
+  development only (`CONFIG_SISMO_USB_VID` / `_PID`). The line settings
+  (baud rate) are ignored.
+- The node writes a 0x00 before each frame too, so a host that opens the
+  port mid-stream resyncs at once.
 
 ### 3.2 BLE GATT
 
@@ -175,7 +183,7 @@ Response:
 | --- | --- | --- |
 | u8 | `temp_source` | 0 none, 1 TMP1075, 2 nRF die sensor (fallback) |
 | i16 | `temp_centi_c` | °C × 100 from `temp_source` |
-| i16 | `die_centi_c` | nRF die temperature, always reported |
+| i16 | `die_centi_c` | nRF die temperature; -32768 (INT16_MIN) = not available. On the nRF5340 the TEMP peripheral belongs to the network core, so the app core reports -32768 (step 7) |
 | u8 | `humidity_state` | 0 OK, 1 not present, 2 error |
 | u16 | `rh_centi_pct` | %RH × 100, valid only if `humidity_state` = 0 |
 
@@ -297,8 +305,40 @@ Target throughput: about 100 kB/s over BLE (25 MB in about 4 min, as in the
 spec). Over USB, more than 420 kB/s is needed for "25 MB in under a minute".
 Measure both in steps 7 and 8.
 
+Measured over USB (step 7, DK to a Windows 11 PC, `tools/sismo_dl.py`):
+**637–647 kB/s**, every block CRC good (25 MB in about 40 s; the DK's 8 MB
+log in 13 s). Getting there took two changes:
+
+| Build | USB download |
+| --- | --- |
+| App core at 64 MHz, Zephyr CDC ACM class | 110 kB/s |
+| 128 MHz, Zephyr class | 187 kB/s |
+| 128 MHz, SISMO copy of the class (4 KB bulk IN transfers) | 640 kB/s |
+
+- The startup code leaves the app core at 64 MHz (nRF5340 errata 42
+  workaround); `CONFIG_SISMO_CPU_CLOCK_128MHZ` sets it to 128 MHz.
+- Zephyr's CDC ACM class sends one 64-byte packet per transfer, and each
+  packet goes through the work queue and two USB threads: about 145 µs of
+  CPU per packet at 128 MHz. The SISMO copy (`sismo_cdc_acm.c`) hands the
+  UDC driver 4 KB buffers, which it splits into packets in its interrupt
+  handler.
+- The PC side is not the limit: in the slow builds the tool spent 97 % of
+  its time waiting in `serial.read`.
+
 **`SESS_READ_ABORT` (0x32)**: request empty. The node stops after the current
 chunk and sends `BULK_END` with `reason` 1.
+
+**Stalled download** (decided 2026-12-23, after step 7): if the transport
+takes no chunk for **5 s** (the host stopped reading: tool killed, port
+closed, PC hung), the node cancels the download by itself.
+- No `BULK_END` is sent, since nobody is reading it. A host that wakes up
+  later sees no more events, times out, and re-reads what it misses.
+- The node is then idle again: a new `SESS_READ` or `REC_START` works, with
+  no `BUSY`. Before the 5 s, a new `SESS_READ` gets `BUSY`; the PC tool then
+  sends `SESS_READ_ABORT` and retries.
+- 5 s lets a PC pause for a while without losing the download.
+- Same rule on BLE (step 8): it lives in the transport-independent core
+  (`proto_tick`).
 
 **`SESS_ERASE` (0x33)**: request u32 `session_id`.
 - It marks the session deleted (log_format.md section 6, rule 6). Instant.
@@ -378,8 +418,14 @@ Both preview events start with this header:
 | --- | --- | --- |
 | u32 | `frame` | Frame counter |
 | i64 | `t_us` | Time of the first sample in the window |
-| u16 | `rate_hz` | |
+| u16 | `rate_hz` | Nominal rate: 1600 or 3200 |
+| u32 | `rate_mhz` | Measured ADXL313 rate in mHz (RD-5), e.g. 3296171 for 3296.171 Hz; 0 = not measured yet, use `rate_hz` |
 | u8 | `axis` | 0 x, 1 y, 2 z, 3 all (raw) |
+
+The ADXL313 runs about 3 % away from its nominal rate, differently on each
+node (review point 5). `rate_mhz` is the rate the node measures from the
+hardware-timestamped INT1 edges, so each frame describes itself and the
+receiver needs no other state.
 
 **`PREVIEW_FFT` (0xE0)**: after the header:
 
@@ -393,7 +439,8 @@ Both preview events start with this header:
 
 - One event per axis. A spectrum that does not fit in one frame is sent as
   several events, each with its own `first_bin`.
-- Bin k is at k × `rate_hz` / `n_fft` Hz.
+- Bin k is at k × `rate_mhz` / 1000 / `n_fft` Hz (k × `rate_hz` / `n_fft`
+  if `rate_mhz` is 0).
 - Linear scale: u16, amplitude in 0.1 mg units, so a sine of amplitude A mg
   reads A. This is the same convention as SISMO_web's `mag_mg` (Hann window,
   mean removed).
@@ -416,6 +463,8 @@ Both preview events start with this header:
 - Response at both recording rates: flat within 0.1 dB from 0 to
   0.4 × `raw_rate_hz`, at least 60 dB down from 0.5 × `raw_rate_hz`. Only
   0 to 0.4 × `raw_rate_hz` is clean (0–80 Hz at 200 Hz).
+- The real output rate is `raw_rate_hz` × `rate_mhz` / (1000 × `rate_hz`)
+  (about 3 % off the nominal 100, 200 or 400 Hz).
 - `t_us` is the time the first sample stands for: the filter delay
   (about 105 ms at 200 Hz) is already subtracted.
 - Coefficients: `src/dsp/dsp_fir_tables.c`, generated by

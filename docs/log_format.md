@@ -88,7 +88,14 @@ leaves those bytes at 0xFF.
 ### 3.3 Time base
 
 `t0_us` is the time of the block's first sample, in µs, as a signed 64-bit
-integer. Sample i of the block is at `t0_us + i × 1 000 000 / rate_hz`.
+integer. `rate_hz` is the nominal rate: the real ADXL313 rate differs by
+about 3 % and wanders by 50–110 ppm within a session (step 6), so sample i
+is **not** at `t0_us + i × 1 000 000 / rate_hz`. A reader times each sample
+by linear interpolation between this block's `t0_us` and the next block's,
+using `sample_index` as the anchor; past the last block's `t0_us` it uses
+the mean local rate of the last blocks (RD-4 amendment, done in
+`tools/sismo_dl.py`, measured on the DK in step 7). A missing block leaves a
+gap but does not shift the times of the others.
 
 - **Synced** (`TIME_SYNCED` set): µs since the Unix epoch, UTC, as
   distributed by the central. This matches the SISMO_web contract, which

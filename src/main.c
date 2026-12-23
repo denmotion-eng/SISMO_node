@@ -3,7 +3,8 @@
  * @brief   SISMO node firmware entry point.
  *
  * ADXL313 streaming at 3200 Hz with hardware INT1 timestamps (step 5),
- * recording to the flash log (step 6), TMP1075 one-shot temperature.
+ * recording to the flash log (step 6), TMP1075 one-shot temperature,
+ * command protocol over USB CDC-ACM (step 7).
  * Prints a rate and loss check and a temperature every minute on the
  * console (J-Link virtual COM port), which also carries the bench shell
  * (bench_shell.c).
@@ -11,18 +12,18 @@
  * Style: BARR-C naming, MISRA-inspired subset.
  */
 
+#include <errno.h>
 #include <stdint.h>
 
-#include <zephyr/device.h>
-#include <zephyr/devicetree.h>
-#include <zephyr/drivers/sensor.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 
 #include <app_version.h>
 
+#include "proto_service.h"
 #include "recorder.h"
 #include "sampling.h"
+#include "temp_sensor.h"
 #include "ts_capture.h"
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
@@ -36,43 +37,26 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 /** FIFO depth: entries at or above this mean samples may be lost. */
 #define MAIN_FIFO_FULL          (32U)
 
-#define TEMP_NODE   DT_ALIAS(temp0)
-
-#if DT_NODE_HAS_STATUS_OKAY(TEMP_NODE)
-static const struct device *const s_temp_dev = DEVICE_DT_GET(TEMP_NODE);
-#else
-static const struct device *const s_temp_dev = NULL;
-#endif
-
-/* One-shot reading: the TMP1075 driver (shutdown-mode) starts a single
- * conversion on each fetch and leaves the sensor in shutdown. */
+/* One-shot TMP1075 reading, logged. */
 static void prv_temp_report(void)
 {
-    struct sensor_value val;
-    int64_t             milli;
-    int                 rc;
+    int32_t milli = 0;
+    int32_t rc    = temp_sensor_read(&milli);
 
-    if ((s_temp_dev == NULL) || !device_is_ready(s_temp_dev))
+    if (rc == -ENODEV)
     {
         LOG_WRN("TMP1075 not present");
-        return;
     }
-
-    rc = sensor_sample_fetch(s_temp_dev);
-    if (rc == 0)
-    {
-        rc = sensor_channel_get(s_temp_dev, SENSOR_CHAN_AMBIENT_TEMP, &val);
-    }
-    if (rc != 0)
+    else if (rc != 0)
     {
         LOG_ERR("TMP1075 read failed (%d)", rc);
-        return;
     }
-
-    milli = sensor_value_to_milli(&val);
-    LOG_INF("TMP1075: %s%d.%03d C", (milli < 0) ? "-" : "",
-            (int)(((milli < 0) ? -milli : milli) / 1000),
-            (int)(((milli < 0) ? -milli : milli) % 1000));
+    else
+    {
+        LOG_INF("TMP1075: %s%d.%03d C", (milli < 0) ? "-" : "",
+                (int)(((milli < 0) ? -milli : milli) / 1000),
+                (int)(((milli < 0) ? -milli : milli) % 1000));
+    }
 }
 
 /* Measured rate from the edge timestamps, in mHz. 0 if not enough data. */
@@ -108,14 +92,20 @@ static void prv_check_report(const sampling_stats_t *s)
 int main(void)
 {
     sampling_stats_t s;
+    proto_config_t   cfg;
     uint32_t         tick = 0U;
     int32_t          rc;
 
     LOG_INF("SISMO node %s (%s)", APP_VERSION_STRING, CONFIG_BOARD_TARGET);
+    LOG_INF("CPU clock %u MHz", (unsigned int)(SystemCoreClock / 1000000U));
 
     prv_temp_report();
 
-    rc = sampling_start(ADXL313_ODR_3200HZ, ADXL313_RANGE_2G);
+    /* Rate and range from the saved configuration (SET_RATE, SET_RANGE). */
+    (void)proto_service_load_config(&cfg);
+    rc = sampling_start((cfg.rate_hz == 1600U) ? ADXL313_ODR_1600HZ :
+                                                 ADXL313_ODR_3200HZ,
+                        (adxl313_range_t)cfg.range);
     if (rc != 0)
     {
         LOG_ERR("sampling start failed (%d)", rc);
@@ -126,6 +116,15 @@ int main(void)
     if (recorder_init() != 0)
     {
         LOG_ERR("recorder not available");
+    }
+    /* After the recorder: commands work on its log store. */
+    else if (proto_service_start() != 0)
+    {
+        LOG_ERR("command protocol not available");
+    }
+    else
+    {
+        /* commands over USB */
     }
 
     for (;;)

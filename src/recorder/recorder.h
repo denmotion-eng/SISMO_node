@@ -72,6 +72,22 @@ void         recorder_unlock(void);
 /** Restart the erase-ahead of the free space (e.g. after Erase all). */
 void recorder_prepare_again(void);
 
+/**
+ * For a session opened directly on the store (protocol REC_START, under
+ * recorder_lock()): start feeding it with samples. No duration: the
+ * protocol stops the session itself.
+ */
+void recorder_attach(void);
+
+/**
+ * Before closing a session directly on the store: stop accepting samples
+ * and store what is already queued. The caller then calls log_store_stop().
+ */
+void recorder_detach(void);
+
+/** Node identity written in sessions started by recorder_start(). */
+void recorder_set_identity(uint8_t node_id, uint8_t wheel);
+
 #ifdef __cplusplus
 }
 #endif

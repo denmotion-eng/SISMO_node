@@ -76,4 +76,9 @@
 #define PROTO_BULK_ABORTED          (1U)
 #define PROTO_BULK_FLASH_ERROR      (2U)
 
+/* A download whose transport takes no chunk for this long is cancelled
+ * (host stopped reading, e.g. the PC tool was killed). No BULK_END is sent:
+ * nobody is reading it. */
+#define PROTO_BULK_STALL_MS         (5000U)
+
 #endif /* PROTO_DEFS_H */

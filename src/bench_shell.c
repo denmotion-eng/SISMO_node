@@ -9,8 +9,10 @@
  *   sess list | sess verify <id> | sess erase <id> | sess erase_all yes
  *   logflash stats [reset] | logflash bench [n4k] [n64k]
  *   samp status
+ *   usbtx <n>   (step 7: n raw bytes to the protocol USB port)
  */
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -23,6 +25,7 @@
 #include "recorder.h"
 #include "sampling.h"
 #include "ts_capture.h"
+#include "usb_transport.h"
 
 #define BENCH_MAX_FIT     (2048U)   /* blocks kept for the residual check */
 #define BENCH_BIG_BLOCKS  (16U)
@@ -426,6 +429,41 @@ static int cmd_samp_status(const struct shell *sh, size_t argc, char **argv)
     return 0;
 }
 
+/* ---- usbtx (step 7 class test) ------------------------------------------ */
+
+/* Writes exactly n bytes of a non-zero pattern (no frame, no 0x00) to the
+ * protocol USB port, so the PC can check that transfers of any length,
+ * 64-byte multiples included (zero-length packet), arrive without delay.
+ * Only while the protocol is idle: it shares the TX ring with it. */
+static int cmd_usb_tx(const struct shell *sh, size_t argc, char **argv)
+{
+    static uint8_t chunk[256];
+    unsigned long  n;
+    size_t         left;
+    size_t         len;
+    size_t         i;
+    int32_t        rc = 0;
+
+    (void)argc;
+    n = strtoul(argv[1], NULL, 10);
+    if ((n == 0UL) || (n > 65536UL))
+    {
+        shell_error(sh, "n: 1 .. 65536");
+        return -EINVAL;
+    }
+    for (i = 0U; i < sizeof(chunk); i++)
+    {
+        chunk[i] = (uint8_t)(1U + (i % 255U));
+    }
+    for (left = (size_t)n; (left > 0U) && (rc == 0); left -= len)
+    {
+        len = MIN(left, sizeof(chunk));
+        rc  = usb_transport_write(chunk, len, K_MSEC(1000));
+    }
+    shell_print(sh, "usbtx %lu bytes: %s", n, (rc == 0) ? "queued" : "timeout");
+    return (rc == 0) ? 0 : -EIO;
+}
+
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_rec,
     SHELL_CMD_ARG(start, NULL, "start [seconds] [name]", cmd_rec_start, 1, 2),
     SHELL_CMD(stop, NULL, "stop the recording", cmd_rec_stop),
@@ -452,3 +490,5 @@ SHELL_CMD_REGISTER(rec, &sub_rec, "recording", NULL);
 SHELL_CMD_REGISTER(sess, &sub_log, "sessions in the flash log", NULL);
 SHELL_CMD_REGISTER(logflash, &sub_flash, "log flash timings", NULL);
 SHELL_CMD_REGISTER(samp, &sub_samp, "sampling", NULL);
+SHELL_CMD_ARG_REGISTER(usbtx, NULL, "usbtx <n>: n raw bytes to the protocol USB port",
+                       cmd_usb_tx, 2, 0);

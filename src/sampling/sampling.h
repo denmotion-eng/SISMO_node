@@ -61,6 +61,20 @@ typedef struct
  */
 int32_t sampling_start(adxl313_odr_t odr, adxl313_range_t range);
 
+/**
+ * Change rate and range while streaming (between sessions only). Done by
+ * the sampling thread: streaming stops, the ADXL313 is reconfigured, the
+ * timing state and statistics restart. No-op if nothing changes.
+ *
+ * @param rate_hz 1600 or 3200.
+ * @param range   ADXL313 range code, 0-3.
+ * @return 0 on success, -EINVAL, -EIO or -ETIMEDOUT.
+ */
+int32_t sampling_configure(uint16_t rate_hz, uint8_t range);
+
+/** Read the ADXL313 IDs (self-test), done by the sampling thread. */
+int32_t sampling_read_id(adxl313_id_t *id);
+
 /** Largest number of samples in one chunk handed to the sink. */
 #define SAMPLING_CHUNK_MAX  (24U)
 

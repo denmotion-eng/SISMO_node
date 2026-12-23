@@ -87,6 +87,21 @@ static uint8_t           s_range;
 static uint32_t          s_timer0;  /* timer value at the time reference */
 static int64_t           s_up0_us;  /* uptime at that moment, us         */
 
+/* Requests run by the sampling thread, so the SPI sequence and the timing
+ * state stay in one thread. One request at a time (s_req_lock). */
+#define SAMPLING_REQ_NONE       (0)
+#define SAMPLING_REQ_CONFIGURE  (1)
+#define SAMPLING_REQ_READ_ID    (2)
+#define SAMPLING_REQ_TIMEOUT_MS (1000U)
+
+static K_MUTEX_DEFINE(s_req_lock);
+static K_SEM_DEFINE(s_req_done, 0, 1);
+static atomic_t          s_req;
+static adxl313_odr_t     s_req_odr;
+static adxl313_range_t   s_req_range;
+static adxl313_id_t      s_req_id;
+static int32_t           s_req_rc;
+
 /* ---- Private helpers --------------------------------------------------- */
 
 static void prv_int1_handler(void *user)
@@ -215,11 +230,98 @@ static int64_t prv_local_ns(uint64_t hf_ext_us)
     return (s_up0_us + (int64_t)hf_ext_us) * SAMPLING_NS_PER_US;
 }
 
+static void prv_make_cfg(adxl313_odr_t odr, adxl313_range_t range,
+                         adxl313_config_t *cfg)
+{
+    (void)memset(cfg, 0, sizeof(*cfg));
+    cfg->odr            = odr;
+    cfg->low_power      = false;
+    cfg->range          = range;
+    cfg->full_res       = true;
+    cfg->i2c_disable    = true;
+    cfg->fifo.mode      = ADXL313_FIFO_STREAM;
+    cfg->fifo.watermark = SAMPLING_WATERMARK;
+}
+
+/* Run a pending request in the sampling thread. Returns true if the timing
+ * state must restart (rate or range changed). */
+static bool prv_run_request(void)
+{
+    adxl313_config_t cfg;
+    uint8_t          int_en = 0U;
+    int32_t          rc     = 0;
+    bool             restart = false;
+    k_spinlock_key_t key;
+
+    if (atomic_get(&s_req) == SAMPLING_REQ_READ_ID)
+    {
+        rc = (adxl313_read_id(&s_dev, &s_req_id) == ADXL313_OK) ? 0 : -EIO;
+    }
+    else
+    {
+        /* Stop the watermark interrupt, reconfigure, restart streaming. */
+        prv_make_cfg(s_req_odr, s_req_range, &cfg);
+        if (adxl313_reg_write(&s_dev, ADXL313_REG_INT_ENABLE, &int_en, 1U) !=
+            ADXL313_OK)
+        {
+            rc = -EIO;
+        }
+        if ((rc == 0) && (adxl313_init(&s_dev, &cfg) != ADXL313_OK))
+        {
+            rc = -EIO;
+        }
+        int_en = ADXL313_INT_WATERMARK;
+        if ((rc == 0) &&
+            (adxl313_reg_write(&s_dev, ADXL313_REG_INT_ENABLE, &int_en, 1U) !=
+             ADXL313_OK))
+        {
+            rc = -EIO;
+        }
+        if (rc == 0)
+        {
+            s_rate_hz = (s_req_odr == ADXL313_ODR_3200HZ) ? 3200U : 1600U;
+            s_range   = (uint8_t)s_req_range;
+        }
+        /* New rate: measured period, edges and counters start again. */
+        k_msgq_purge(&s_edge_q);
+        key = k_spin_lock(&s_stats_lock);
+        (void)memset(&s_stats, 0, sizeof(s_stats));
+        k_spin_unlock(&s_stats_lock, key);
+        restart = true;
+        LOG_INF("reconfigured: %u Hz, range code %u (%d)", s_rate_hz,
+                s_range, rc);
+    }
+
+    s_req_rc = rc;
+    (void)atomic_set(&s_req, SAMPLING_REQ_NONE);
+    k_sem_give(&s_req_done);
+    return restart;
+}
+
+static int32_t prv_request(int32_t kind)
+{
+    int32_t rc;
+
+    k_sem_reset(&s_req_done);
+    (void)atomic_set(&s_req, kind);
+    if (k_sem_take(&s_req_done, K_MSEC(SAMPLING_REQ_TIMEOUT_MS)) != 0)
+    {
+        (void)atomic_set(&s_req, SAMPLING_REQ_NONE);
+        rc = -ETIMEDOUT;
+    }
+    else
+    {
+        rc = s_req_rc;
+    }
+    return rc;
+}
+
 static void prv_thread(void *p1, void *p2, void *p3)
 {
     edge_msg_t   msg;
     edge_msg_t   prev     = { 0U, 0U };
     bool         primed   = false;
+    bool         have_prev = false;
     bool         have_ref = false;
     bool         have_next = false;
     uint64_t     span_hf  = 0U;
@@ -251,6 +353,20 @@ static void prv_thread(void *p1, void *p2, void *p3)
     {
         is_edge = (k_msgq_get(&s_edge_q, &msg,
                               K_MSEC(SAMPLING_EDGE_TIMEOUT_MS)) == 0);
+        if ((atomic_get(&s_req) != SAMPLING_REQ_NONE) && prv_run_request())
+        {
+            /* Rate or range changed: start timing from scratch, the first
+             * edge after this is discarded again. */
+            primed    = false;
+            have_ref  = false;
+            have_next = false;
+            have_end  = false;
+            span_hf   = 0U;
+            span_lf   = 0U;
+            max_ent   = 0U;
+            redrains  = 0U;
+            continue;
+        }
         stale = false;
         if (is_edge && have_end && ((int32_t)(msg.t_hf - drain_end) < 0))
         {
@@ -279,7 +395,9 @@ static void prv_thread(void *p1, void *p2, void *p3)
         period = prv_period_ns();
         if (is_edge)
         {
-            hf_ext = primed ? (hf_ext + (uint32_t)(msg.t_hf - prev.t_hf)) :
+            /* Chained from the previous edge (5 ms apart), so the 32-bit timer
+             * wrap (71 min) never matters, also after a reconfigure. */
+            hf_ext = have_prev ? (hf_ext + (uint32_t)(msg.t_hf - prev.t_hf)) :
                               (uint64_t)(uint32_t)(msg.t_hf - s_timer0);
         }
         if (is_edge && ((src & ADXL313_INT_OVERRUN) == 0U))
@@ -393,7 +511,8 @@ static void prv_thread(void *p1, void *p2, void *p3)
         }
         if (is_edge)
         {
-            prev = msg;
+            prev      = msg;
+            have_prev = true;
         }
         s_stats.max_entries = (uint32_t)max_ent;
         s_stats.redrains   += redrains;
@@ -412,21 +531,13 @@ int32_t sampling_start(adxl313_odr_t odr, adxl313_range_t range)
     adxl313_status_t st;
     int32_t          rc;
     uint8_t          int_en = ADXL313_INT_WATERMARK;
-    const adxl313_config_t cfg =
-    {
-        .odr         = odr,
-        .low_power   = false,
-        .range       = range,
-        .full_res    = true,
-        .i2c_disable = true,
-        .fifo        = { .mode = ADXL313_FIFO_STREAM,
-                         .watermark = SAMPLING_WATERMARK }
-    };
+    adxl313_config_t cfg;
 
     if ((odr != ADXL313_ODR_1600HZ) && (odr != ADXL313_ODR_3200HZ))
     {
         return -EINVAL;
     }
+    prv_make_cfg(odr, range, &cfg);
     s_rate_hz = (odr == ADXL313_ODR_3200HZ) ? 3200U : 1600U;
     s_range   = (uint8_t)range;
 
@@ -540,4 +651,46 @@ uint8_t sampling_range(void)
 uint16_t sampling_lsb_per_g(void)
 {
     return s_dev.lsb_per_g;
+}
+
+int32_t sampling_configure(uint16_t rate_hz, uint8_t range)
+{
+    int32_t rc;
+
+    if (((rate_hz != 1600U) && (rate_hz != 3200U)) ||
+        (range > (uint8_t)ADXL313_RANGE_4G))
+    {
+        return -EINVAL;
+    }
+    if ((rate_hz == s_rate_hz) && (range == s_range))
+    {
+        return 0;
+    }
+
+    (void)k_mutex_lock(&s_req_lock, K_FOREVER);
+    s_req_odr   = (rate_hz == 3200U) ? ADXL313_ODR_3200HZ : ADXL313_ODR_1600HZ;
+    s_req_range = (adxl313_range_t)range;
+    rc = prv_request(SAMPLING_REQ_CONFIGURE);
+    (void)k_mutex_unlock(&s_req_lock);
+
+    return rc;
+}
+
+int32_t sampling_read_id(adxl313_id_t *id)
+{
+    int32_t rc;
+
+    if (id == NULL)
+    {
+        return -EINVAL;
+    }
+    (void)k_mutex_lock(&s_req_lock, K_FOREVER);
+    rc = prv_request(SAMPLING_REQ_READ_ID);
+    if (rc == 0)
+    {
+        *id = s_req_id;
+    }
+    (void)k_mutex_unlock(&s_req_lock);
+
+    return rc;
 }

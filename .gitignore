@@ -5,3 +5,8 @@ twister-out*/
 __pycache__/
 .vscode/*
 !.vscode/extensions.json
+
+
+# PC tool output
+downloads/
+.pytest_cache/

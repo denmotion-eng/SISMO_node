@@ -1,3 +1,59 @@
-# SISMO node application Kconfig. Project options will be added here.
+# SISMO node application Kconfig.
+
+menu "SISMO node"
+
+config SISMO_CPU_CLOCK_128MHZ
+	bool "Run the nRF5340 application core at 128 MHz"
+	depends on SOC_NRF5340_CPUAPP
+	default y
+	help
+	  The startup code (nRF5340 errata 42 workaround) leaves the
+	  application core at 64 MHz. Plan step 7 measured the sampling thread
+	  at about 39 % of the CPU at 64 MHz and 20 % at 128 MHz, and the USB
+	  download CPU-bound, so the clock divider is set to 1 at early boot.
+
+config SISMO_CDC_ACM
+	bool "SISMO copy of the USB CDC ACM class"
+	depends on SERIAL
+	depends on USB_DEVICE_STACK_NEXT
+	depends on DT_HAS_SISMO_CDC_ACM_UART_ENABLED
+	select SERIAL_HAS_DRIVER
+	select SERIAL_SUPPORT_INTERRUPT
+	select RING_BUFFER
+	select UART_INTERRUPT_DRIVEN
+	default y
+	help
+	  Local copy of Zephyr's CDC ACM class with large bulk IN transfers
+	  (src/transport/usb/sismo_cdc_acm.c). Replaces CONFIG_USBD_CDC_ACM_CLASS.
+
+if SISMO_CDC_ACM
+
+config SISMO_USB_VID
+	hex "USB vendor ID"
+	default 0x2fe3
+	help
+	  0x2fe3 / 0x0004 are the Zephyr Project test IDs, for development
+	  only. A product needs its own vendor and product IDs.
+
+config SISMO_USB_PID
+	hex "USB product ID"
+	default 0x0004
+
+config SISMO_USB_MANUFACTURER
+	string "USB manufacturer string"
+	default "SISMO"
+
+config SISMO_USB_PRODUCT
+	string "USB product string"
+	default "SISMO node"
+
+config SISMO_USB_MAX_POWER
+	int "USB bMaxPower in 2 mA units"
+	default 125
+	range 0 250
+
+endif # SISMO_CDC_ACM
+
+endmenu
 
 source "Kconfig.zephyr"

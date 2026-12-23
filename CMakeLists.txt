@@ -12,6 +12,8 @@ target_include_directories(app PRIVATE
     src/sampling
     src/recorder
     src/timesync
+    src/health
+    src/transport/usb
     lib/adxl313
 )
 
@@ -30,9 +32,24 @@ target_sources(app PRIVATE
     src/log/log_flash_zephyr.c
     src/recorder/recorder.c
     src/timesync/timebase.c
+    src/health/temp_sensor.c
+    src/protocol/proto_service.c
+    src/transport/usb/usb_transport.c
+    src/transport/usb/usb_device.c
     src/bench_shell.c
     # ADXL313: driver core + Zephyr port only. adxl313_port_xspi.* and
     # main_probe.* are Vitis references and are not built.
     lib/adxl313/adxl313.c
     lib/adxl313/adxl313_port_zephyr.c
 )
+
+target_sources_ifdef(CONFIG_SISMO_CPU_CLOCK_128MHZ app PRIVATE
+    src/common/cpu_clock.c)
+
+# SISMO copy of the USB CDC ACM class (Apache-2.0, from Zephyr); it uses the
+# stack's private usbd_msg.h like the upstream class does.
+if(CONFIG_SISMO_CDC_ACM)
+    target_sources(app PRIVATE src/transport/usb/sismo_cdc_acm.c)
+    target_include_directories(app PRIVATE
+        ${ZEPHYR_BASE}/subsys/usb/device_next)
+endif()

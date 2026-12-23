@@ -452,6 +452,21 @@ ZTEST(protocol, test_duration_and_sensor_failure)
     }
 }
 
+/* A timed session stopped outside the protocol (the firmware's recorder
+ * stops on log full) must not leave its stop time behind for the next,
+ * untimed session (step 7). */
+ZTEST(protocol, test_stale_duration_not_reused)
+{
+    zassert_equal(rec_start(0U, 2U), PROTO_ST_OK, "2 s session");
+    zassert_equal(log_store_stop(&g_store, LOG_END_FULL), LOG_OK,
+                  "stopped by the store, not the protocol");
+
+    zassert_equal(rec_start(0U, 0U), PROTO_ST_OK, "untimed session");
+    g_now_ms += 5000U;
+    proto_tick(&g_ctx);
+    zassert_true(g_store.recording, "old stop time ignored");
+}
+
 /* ---- Config ------------------------------------------------------------ */
 
 ZTEST(protocol, test_rate_and_range_refused_while_recording)
@@ -718,4 +733,44 @@ ZTEST(protocol, test_bulk_abort_and_busy)
     zassert_equal(le_get_u32(&ev[5]), 1U, "one block sent");
     zassert_equal(ev[9], PROTO_BULK_ABORTED, "aborted");
     zassert_equal(rec_start(10U, 0U), PROTO_ST_OK, "free again");
+}
+
+ZTEST(protocol, test_bulk_stall_cancels)
+{
+    uint8_t  p[13] = { 0 };
+    uint8_t  ev[USB_MAX];
+    size_t   n;
+    uint32_t stalls = g_ctx.bulk_stalls;
+
+    zassert_equal(rec_start(9U, 0U), PROTO_ST_OK, "");
+    record_samples(3U * LOG_SAMPLES_PER_BLOCK);
+    zassert_equal(cmd0(PROTO_CMD_REC_STOP), PROTO_ST_OK, "");
+
+    le_put_u32(&p[1], 9U);
+    le_put_u32(&p[9], 0xFFFFFFFFUL);
+    zassert_equal(cmd(PROTO_CMD_SESS_READ, p, 13U), PROTO_ST_OK, "");
+    zassert_true(proto_bulk_next(&g_ctx, PROTO_TRANSPORT_USB, ev,
+                                 sizeof(ev), &n), "first block");
+
+    /* Slow host: a chunk taken every 4.9 s keeps the download alive. */
+    g_now_ms += PROTO_BULK_STALL_MS - 100U;
+    proto_tick(&g_ctx);
+    zassert_true(g_ctx.bulk.active, "still running at 4.9 s");
+    zassert_true(proto_bulk_next(&g_ctx, PROTO_TRANSPORT_USB, ev,
+                                 sizeof(ev), &n), "second block");
+    g_now_ms += PROTO_BULK_STALL_MS - 100U;
+    proto_tick(&g_ctx);
+    zassert_true(g_ctx.bulk.active, "timer restarts at each chunk");
+
+    /* Host gone: 5 s without a chunk cancels it, without BULK_END. */
+    g_now_ms += 200U;
+    proto_tick(&g_ctx);
+    zassert_false(g_ctx.bulk.active, "cancelled after 5 s");
+    zassert_equal(g_ctx.bulk_stalls, stalls + 1U, "counted");
+    zassert_false(proto_bulk_next(&g_ctx, PROTO_TRANSPORT_USB, ev,
+                                  sizeof(ev), &n), "nothing more to send");
+    zassert_equal(cmd0(PROTO_CMD_REC_STATUS), PROTO_ST_OK, "");
+    zassert_equal(g_r.payload[0], 0U, "idle");
+    zassert_equal(cmd(PROTO_CMD_SESS_READ, p, 13U), PROTO_ST_OK,
+                  "new download accepted");
 }

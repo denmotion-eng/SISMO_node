@@ -47,6 +47,8 @@ static uint32_t          s_pending_lost;  /* sink side only              */
 static int64_t           s_stop_after_us; /* duration; 0: until stopped  */
 static int64_t           s_t_start_us;    /* first chunk time            */
 static bool              s_have_start;
+static uint8_t           s_node_id;       /* persisted identity (step 7) */
+static uint8_t           s_wheel = LOG_WHEEL_UNSET;
 static bool              s_prepare_done;
 static bool              s_ready;
 
@@ -376,8 +378,8 @@ int32_t recorder_start(uint32_t duration_s, const char *name,
     p.rate_hz     = sampling_rate_hz();
     p.range       = sampling_range();
     p.lsb_per_g   = sampling_lsb_per_g();
-    p.node_id     = 0U;  /* node identity comes with settings (step 7) */
-    p.wheel       = LOG_WHEEL_UNSET;
+    p.node_id     = s_node_id;
+    p.wheel       = s_wheel;
     p.start_us    = (int64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks());
     p.time_synced = false;
     if (name != NULL)
@@ -486,5 +488,56 @@ void recorder_prepare_again(void)
 {
     (void)k_mutex_lock(&s_lock, K_FOREVER);
     s_prepare_done = false;
+    (void)k_mutex_unlock(&s_lock);
+}
+
+void recorder_attach(void)
+{
+    sampling_chunk_t c;
+    k_spinlock_key_t key;
+
+    (void)k_mutex_lock(&s_lock, K_FOREVER);
+    while (k_msgq_get(&s_chunk_q, &c, K_NO_WAIT) == 0)
+    {
+    }
+    s_pending_lost  = 0U;
+    s_stop_after_us = 0;
+    s_have_start    = false;
+
+    key = k_spin_lock(&s_st_lock);
+    s_status.session_id    = s_store.hdr.session_id;
+    s_status.dropped       = 0U;
+    s_status.queue_max     = 0U;
+    s_status.append_max_us = 0U;
+    s_status.last_error    = 0;
+    s_status.end_flags     = 0U;
+    k_spin_unlock(&s_st_lock, key);
+
+    prv_refresh();
+    (void)atomic_set(&s_accept, 1);
+    LOG_INF("session %u started by command, %u free blocks, %u erased ahead",
+            s_status.session_id, s_status.free_blocks, s_status.erased_ahead);
+    (void)k_mutex_unlock(&s_lock);
+}
+
+void recorder_detach(void)
+{
+    sampling_chunk_t c;
+
+    (void)k_mutex_lock(&s_lock, K_FOREVER);
+    (void)atomic_set(&s_accept, 0);
+    while (s_store.recording && (k_msgq_get(&s_chunk_q, &c, K_NO_WAIT) == 0))
+    {
+        prv_store_chunk(&c);
+    }
+    s_prepare_done = false;  /* erase ahead again once idle */
+    (void)k_mutex_unlock(&s_lock);
+}
+
+void recorder_set_identity(uint8_t node_id, uint8_t wheel)
+{
+    (void)k_mutex_lock(&s_lock, K_FOREVER);
+    s_node_id = node_id;
+    s_wheel   = wheel;
     (void)k_mutex_unlock(&s_lock);
 }
