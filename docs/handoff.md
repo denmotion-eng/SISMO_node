@@ -140,7 +140,7 @@ SISMO_node/
 6. **Logging to the DK's onboard QSPI flash** (MX25R64, 8 MB: 7.2 min at 3200 Hz). Full sessions, recovery after a reset mid-recording. Skip erasing blocks that already read blank, erase in 64 KB blocks where possible, erase ahead while idle, and measure erase times (RD-2). Add the never-reused session ID counter to the index header and update `docs/log_format.md` 5.1 (RD-3). Keep the flash backend swappable for the W25Q512JV (4-byte addressing) later.
 7. **USB CDC-ACM transport.** Commands and bulk session download from a small Python PC tool (`tools/sismo_dl.py`) that checks CRCs, gives each sample its own time by interpolating between block timestamps (not from one fitted rate: the sensor rate wanders, RD-4 amendment), resamples nodes onto a common time grid, reports each node's fitted rate as a diagnostic, and exports CSV and the SISMO_web replay format (RD-4).
 8. **BLE transport.** GATT service: command write, response notify, preview notify, bulk read; 2M PHY, large MTU. Test with nRF Connect for Mobile or a Python `bleak` script.
-9. **Time sync.** Filtered `SYNC_BEACON` over GATT (RD-4), only after a central exists (XIAO nRF52840 receiver project). Measure the real GATT delay and decide the node's behaviour when beacons are missed. Slew the clock correction, never step it, so block timestamps never jump (RD-4 amendment). Until then, stub the timestamp source behind an interface so it can be swapped.
+9. **Time sync.** Filtered `SYNC_BEACON` over GATT (RD-4), only after a central exists (XIAO nRF52840 receiver project). Measure the real GATT delay and decide the node's behaviour when beacons are missed. Slew the clock correction, never step it, so block timestamps never jump (RD-4 amendment). Tune the clocks before recording, not during it (proposal in §11, receiver step R6). Until then, stub the timestamp source behind an interface so it can be swapped.
 10. **MCUboot + DFU** over USB and BLE, with signed images. **BLE security (RD-6):** LE Secure Connections bonding with an accept list. Pairing happens only in a pairing window; after that, only bonded centrals can connect, writes and subscriptions need an encrypted link, and unpairing is a USB command, never BLE. Measure the effect on throughput and reconnect time.
 
 ## 10. Rules for working on this repo
@@ -153,7 +153,15 @@ SISMO_node/
 ## 11. Open questions (do not decide alone)
 
 - Exact block header layout and protocol framing (step 2).
-- Node behaviour when sync beacons are missed (proposal: keep the last correction, clear `TIME_SYNCED` after a timeout); decide in step 9. The DPPI beacon sync is deferred (RD-4).
+- Clock discipline and missed beacons; decide in step 9 with receiver step R6. The DPPI beacon sync is deferred (RD-4). Proposal (Denis, 2026-12-23): tune each clock like a PLL before recording, so only tiny corrections remain while data is captured and the loop cannot oscillate:
+  - **Acquire** (after connecting or losing sync, about 30 s): keep the least-delayed beacons, fit the rate error (ppm) and the offset, correct both at once. A step is allowed here: nothing is recorded.
+  - **Lock:** slow, damped loop (PI). Locked once the remaining error stays under about 200 µs over several windows and the rate estimate moves less than about 1 ppm.
+  - **Track** (locked, and while recording): the same loop with a slower response (about 1 min) and a capped correction rate (about 20 ppm, at most about 4 µs per 205 ms block).
+  - `REC_START_ALL` with a start time is accepted only when the node is locked (`NOT_SYNCED` otherwise). `GET_TIME` `sync_state` becomes 0 none, 1 acquiring, 2 locked.
+  - Missed beacons: holdover at the last corrected rate; "locked" is cleared after a timeout.
+  - The receiver locks to GPS before the drive and stops correcting from GPS while a recording runs, so two loops never run on top of each other.
+  - Optional, decide after measuring drift: in track, the node logs its beacon pairs (local time, receiver time) so the PC tool can refine the timing over the whole drive (small log format addition).
+  - All numbers are starting values, to measure in R6.
 - Charger chip (affects battery commands and power management). Bench setup uses the Adafruit 4755 (BQ24074) breakout.
 - Whether to fit the optional humidity sensor (SHT40) for leak detection.
 - Final module (MDBT53-DB-40, BT40F or assembled board): affects the board overlay only.
