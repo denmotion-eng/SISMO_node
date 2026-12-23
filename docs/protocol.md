@@ -105,9 +105,9 @@ USB.
 - On connection the node asks for the 2M PHY and 251-byte data length. It
   prefers a 15–30 ms connection interval, and asks for 7.5–15 ms while a BLE
   download runs. The central decides.
-- No pairing or encryption yet: anyone in range can connect. This is an
-  open question for the final firmware; `ERASE_ALL` still needs its
-  two-step confirmation.
+- No pairing or encryption yet: anyone in range can connect (`ERASE_ALL`
+  still needs its two-step confirmation). Step 10 adds bonding with an
+  accept list (RD-6, docs/review_2026-12-20.md).
 - The preview is sent over BLE only, while a central is subscribed to
   Preview and the mode is not off. USB carries no preview in v1.
 - Flow control: at most 8 notifications are queued in the stack. Preview
