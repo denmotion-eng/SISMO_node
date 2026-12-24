@@ -20,6 +20,8 @@
  *   PRE_KERNEL_1 for a console and is exempted from the init-order check).
  * - Own devicetree compatible "sismo,cdc-acm-uart", log module and class
  *   name; the dedicated-workqueue option is dropped (system work queue).
+ * - Ring buffers named sismo_cdc_rb_*, so the copy also links next to
+ *   Zephyr's own class (the SISMO receiver uses both, step R4).
  */
 
 #define DT_DRV_COMPAT sismo_cdc_acm_uart
@@ -1330,8 +1332,9 @@ const static struct usb_desc_header *cdc_acm_hs_desc_##n[] = {			\
 				USBD_DUT_STRING_INTERFACE);			\
 	))									\
 										\
-	RING_BUF_DECLARE(cdc_acm_rb_rx_##n, DT_INST_PROP(n, rx_fifo_size));	\
-	RING_BUF_DECLARE(cdc_acm_rb_tx_##n, DT_INST_PROP(n, tx_fifo_size));	\
+	/* SISMO: own names, no clash with Zephyr's class. */		\
+	RING_BUF_DECLARE(sismo_cdc_rb_rx_##n, DT_INST_PROP(n, rx_fifo_size));	\
+	RING_BUF_DECLARE(sismo_cdc_rb_tx_##n, DT_INST_PROP(n, tx_fifo_size));	\
 										\
 	static const struct cdc_acm_uart_config uart_config_##n = {		\
 		.c_data = &sismo_cdc_##n,						\
@@ -1347,8 +1350,8 @@ const static struct usb_desc_header *cdc_acm_hs_desc_##n[] = {			\
 	static struct cdc_acm_uart_data uart_data_##n = {			\
 		.dev = DEVICE_DT_GET(DT_DRV_INST(n)),				\
 		.line_coding = CDC_ACM_DEFAULT_LINECODING,			\
-		.rx_fifo.rb = &cdc_acm_rb_rx_##n,				\
-		.tx_fifo.rb = &cdc_acm_rb_tx_##n,				\
+		.rx_fifo.rb = &sismo_cdc_rb_rx_##n,				\
+		.tx_fifo.rb = &sismo_cdc_rb_tx_##n,				\
 		.flow_ctrl = DT_INST_PROP(n, hw_flow_control),			\
 		.notif_sem = Z_SEM_INITIALIZER(uart_data_##n.notif_sem, 0, 1),	\
 	};									\
