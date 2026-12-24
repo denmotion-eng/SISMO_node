@@ -265,3 +265,14 @@ def test_receiver_envelope_parse():
         s.parse_envelope(bytes.fromhex("03 07 07 06 23 01 20 1d bf"))
     with pytest.raises(ValueError):
         s.parse_envelope(bytes.fromhex("02 07 06 23 01 20 1d be"))
+
+
+def test_receiver_scan_result():
+    # SISMO_receiver relay_protocol.md 6: R_SCAN_RESULT, address in LE order.
+    p = (bytes([0x66, 0x55, 0x44, 0x33, 0x22, 0xC1, 1, 0xD6, 3, 0x06])
+         + b"SISMO-3".ljust(16, b"\0"))
+    r = s.parse_scan_result(p)
+    assert r["bt_addr"] == "C1:22:33:44:55:66" and r["random"]
+    assert (r["rssi"], r["node_id"], r["name"]) == (-42, 3, "SISMO-3")
+    assert (r["connected"], r["listed"], r["duplicate"]) == (False, True,
+                                                             True)

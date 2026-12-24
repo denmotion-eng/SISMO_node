@@ -92,6 +92,7 @@ R_CMD = {
     "R_GET_TIME": 0x86, "R_REBOOT": 0x8E, "R_ENTER_UF2": 0x8F,
 }
 R_EVT_NODE_STATE = 0xF0
+R_EVT_SCAN_RESULT = 0xF1
 LINK_STATE = {0: "connecting", 1: "setting up", 2: "ready"}
 CLOCK_STATE = {0: "not set", 1: "locking", 2: "locked", 3: "holding",
                4: "free-running"}
@@ -543,9 +544,53 @@ def receiver_status(rx: Receiver) -> dict:
             "nodes": nodes, "duplicates": dups}
 
 
+def parse_scan_result(p: bytes) -> dict:
+    """R_SCAN_RESULT payload (relay_protocol.md 6), 26 bytes."""
+    addr, atype, rssi, nid, flags, name = struct.unpack("<6sBbBB16s", p)
+    return {"bt_addr": ":".join(f"{b:02X}" for b in addr[::-1]),
+            "random": bool(atype), "rssi": rssi, "node_id": nid,
+            "connected": bool(flags & 1), "listed": bool(flags & 2),
+            "duplicate": bool(flags & 4), "name": fixed_str(name)}
+
+
+def receiver_scan(rx: Receiver, seconds: int) -> None:
+    """R_SCAN for seconds, printing each R_SCAN_RESULT as it comes."""
+    rx.receiver_request("R_SCAN", struct.pack("<H", seconds))
+    print(f"Scanning {seconds} s ...")
+    seen = 0
+    end = time.monotonic() + seconds + 1.0
+    while time.monotonic() < end:
+        for f in rx.frames(min(0.2, max(0.0, end - time.monotonic()))):
+            if f.id != R_EVT_SCAN_RESULT:
+                continue
+            r = parse_scan_result(f.payload)
+            seen += 1
+            tags = [t for t in ("connected", "listed", "duplicate") if r[t]]
+            print(f"  {r['name'] or '?':<16} node {r['node_id']:<3} "
+                  f"{r['bt_addr']}{' (random)' if r['random'] else ''}, "
+                  f"RSSI {r['rssi']} dBm"
+                  f"{', ' + ', '.join(tags) if tags else ''}")
+    print(f"{seen} node(s) seen")
+
+
 def cmd_receiver(rx: Link, args) -> None:
     if not isinstance(rx, Receiver):
         raise SystemExit("Add --receiver.")
+    if args.set_nodes is not None:
+        ids = [int(x) for x in args.set_nodes.replace(",", " ").split()]
+        if len(ids) > 8 or any(not 1 <= i <= 254 for i in ids):
+            raise SystemExit("--set-nodes: up to 8 node IDs, 1-254.")
+        rx.receiver_request("R_SET_NODES", bytes([len(ids)] + ids))
+        args.nodes = True
+    if args.nodes:
+        p = rx.receiver_request("R_GET_NODES").payload
+        ids = list(p[1:1 + p[0]])
+        print("Node list   " + (", ".join(map(str, ids)) if ids else
+                                "empty (any SISMO node)"))
+        return
+    if args.scan is not None:
+        receiver_scan(rx, args.scan)
+        return
     if args.uf2 or args.reboot:
         name = "R_ENTER_UF2" if args.uf2 else "R_REBOOT"
         rx.receiver_request(name)
@@ -1317,6 +1362,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--reboot", action="store_true", help="reboot it")
     p.add_argument("--uf2", action="store_true",
                    help="reboot it into the UF2 bootloader")
+    p.add_argument("--scan", type=int, metavar="SECONDS",
+                   help="scan for SISMO nodes and list what it sees")
+    p.add_argument("--nodes", action="store_true",
+                   help="show the node list it connects to")
+    p.add_argument("--set-nodes", metavar="IDS",
+                   help='set the node list, e.g. "1,2,3,4" ("" = any node)')
 
     sub.add_parser("info", help="firmware, state, config, temperature")
     sub.add_parser("status", help="recording state")
