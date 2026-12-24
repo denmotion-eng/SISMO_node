@@ -162,6 +162,13 @@ SISMO_node/
   - The receiver locks to GPS before the drive and stops correcting from GPS while a recording runs, so two loops never run on top of each other.
   - Optional, decide after measuring drift: in track, the node logs its beacon pairs (local time, receiver time) so the PC tool can refine the timing over the whole drive (small log format addition).
   - All numbers are starting values, to measure in R6.
+- Proposal from receiver step R4 (2026-12-23): rename the two ring buffers in
+  `src/transport/usb/sismo_cdc_acm.c` from `cdc_acm_rb_rx_##n` / `cdc_acm_rb_tx_##n` to
+  `sismo_cdc_rb_rx_##n` / `sismo_cdc_rb_tx_##n` (marked "SISMO:"), so the copy can be linked
+  next to Zephyr's own class. The receiver needs both (relay port and log port) and already
+  carries this change; the names clashed at link time (`multiple definition of
+  cdc_acm_rb_rx_0`). They are the class's only global symbols. No behaviour change on the node,
+  which keeps Zephyr's class off; one node build to check it.
 - Charger chip (affects battery commands and power management). Bench setup uses the Adafruit 4755 (BQ24074) breakout.
 - Whether to fit the optional humidity sensor (SHT40) for leak detection.
 - Final module (MDBT53-DB-40, BT40F or assembled board): affects the board overlay only.

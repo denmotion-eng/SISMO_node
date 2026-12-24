@@ -245,3 +245,23 @@ def test_decode_preview_raw():
     ev = s.decode_preview(s.parse_frame(raw))
     assert (ev.kind, ev.lsb_per_g, ev.t_us) == ("raw", 1024, -105_000)
     assert ev.samples.tolist() == smp.tolist()
+
+
+def test_receiver_envelope_examples():
+    # SISMO_receiver relay_protocol.md 9: GET_VERSION to node 3, seq 5, and
+    # R_GET_TIME to the receiver, seq 9.
+    assert s.envelope_wire(3, s.build_request(0x10, 5)) == bytes.fromhex(
+        "00 03 03 06 05 10 05 8f f0 00")
+    assert s.envelope_wire(0, s.build_request(0x86, 9)) == bytes.fromhex(
+        "00 01 02 06 05 86 09 4e 83 00")
+
+
+def test_receiver_envelope_parse():
+    # relay_protocol.md 9: REC_STATUS seq 1 to node 7, answered NO_NODE.
+    addr, fr = s.parse_envelope(bytes.fromhex("03 07 07 06 23 01 20 1d be"))
+    assert (addr, fr.id, fr.seq, fr.status) == (7, 0x23, 1, 0x20)
+    assert s.STATUS[fr.status] == "NO_NODE"
+    with pytest.raises(ValueError):
+        s.parse_envelope(bytes.fromhex("03 07 07 06 23 01 20 1d bf"))
+    with pytest.raises(ValueError):
+        s.parse_envelope(bytes.fromhex("02 07 06 23 01 20 1d be"))

@@ -15,6 +15,9 @@ Usage (uv installs the dependencies on first run):
     uv run tools/sismo_dl.py export FILE.bin [--out DIR] [--resample HZ]
     uv run tools/sismo_dl.py --ble preview [--mode fft|raw] [--seconds S]
     uv run tools/sismo_dl.py --ble [--ble-name SISMO-1] list   (any command)
+    uv run tools/sismo_dl.py --receiver [--node 1] list    (any command, via
+                                                            SISMO receiver)
+    uv run tools/sismo_dl.py receiver [--reboot | --uf2]
     uv run tools/sismo_dl.py --help
 
 Protocol: docs/protocol.md (frames, COBS over USB, one frame per GATT
@@ -63,6 +66,9 @@ STATUS = {
     0x07: "EXISTS", 0x08: "FLASH_FULL", 0x09: "FLASH_ERROR",
     0x0A: "SENSOR_ERROR", 0x0B: "UNSUPPORTED", 0x0C: "BAD_CONFIRM",
     0x0D: "BUSY", 0x0E: "NOT_SYNCED", 0x0F: "INTERNAL",
+    # Answered by the SISMO receiver for a node (relay_protocol.md 3).
+    0x20: "NO_NODE", 0x21: "NODE_LOST", 0x22: "RELAY_FULL",
+    0x23: "RELAY_REFUSED", 0x24: "DOWNLOAD_ACTIVE",
 }
 ERASE_ALL_CODE = 0x45524153
 RANGE_G = {0: 0.5, 1: 1.0, 2: 2.0, 3: 4.0}
@@ -74,6 +80,21 @@ BULK_REASON = {0: "done", 1: "aborted", 2: "flash error"}
 # USB device of the node (CONFIG_CDC_ACM_SERIAL_VID / _PID).
 USB_VID = 0x2FE3
 USB_PID = 0x0004
+
+# SISMO receiver (SISMO_receiver docs/relay_protocol.md): relay port on USB
+# interface 0, text log on interface 2.
+RECEIVER_PID = 0x0005
+ADDR_RECEIVER = 0x00
+ADDR_ALL = 0xFF
+R_CMD = {
+    "R_GET_VERSION": 0x80, "R_GET_STATUS": 0x81, "R_SCAN": 0x82,
+    "R_GET_NODES": 0x83, "R_SET_NODES": 0x84, "R_SET_TIME": 0x85,
+    "R_GET_TIME": 0x86, "R_REBOOT": 0x8E, "R_ENTER_UF2": 0x8F,
+}
+R_EVT_NODE_STATE = 0xF0
+LINK_STATE = {0: "connecting", 1: "setting up", 2: "ready"}
+CLOCK_STATE = {0: "not set", 1: "locking", 2: "locked", 3: "holding",
+               4: "free-running"}
 
 # ---- Log format constants (docs/log_format.md) ---------------------------
 
@@ -182,7 +203,7 @@ def find_port() -> str:
 
     found = [p for p in list_ports.comports()
              if (p.vid == USB_VID and p.pid == USB_PID)
-             or (p.product or "").startswith("SISMO")]
+             or (p.product or "").startswith("SISMO node")]
     if not found:
         names = ", ".join(p.device for p in list_ports.comports()) or "none"
         raise SystemExit(f"No SISMO node found on USB (ports: {names}). "
@@ -224,7 +245,7 @@ class Link:
 
         State-changing commands are safe to retry (the node answers a
         repeat from its cache, protocol.md 2)."""
-        cmd_id = CMD[name]
+        cmd_id = CMD[name] if name in CMD else R_CMD[name]
         self.seq = (self.seq + 1) & 0xFF
         frame = build_request(cmd_id, self.seq, payload)
         for _ in range(self.retries):
@@ -370,6 +391,189 @@ class BleNode(Link):
                 yield parse_frame(raw)
             except ValueError:
                 self.bad_frames += 1
+
+
+# ---- Through the SISMO receiver (SISMO_receiver relay_protocol.md) -------
+
+
+def envelope_wire(addr: int, frame: bytes) -> bytes:
+    """00 | COBS(addr u8 | frame) | 00, host to receiver."""
+    return b"\x00" + cobs_encode(bytes([addr & 0xFF]) + frame) + b"\x00"
+
+
+def parse_envelope(enc: bytes) -> tuple[int, Frame]:
+    """One COBS-encoded envelope from the receiver: (addr, frame).
+    Raises ValueError if it is damaged (the frame's len and CRC)."""
+    env = cobs_decode(enc)
+    if len(env) < 8:
+        raise ValueError("envelope too short")
+    return env[0], parse_frame(env[1:])
+
+
+def find_receiver_port() -> str:
+    """The receiver's relay port: VID/PID 0x2FE3/0x0005, USB interface 0
+    (interface 2 is its text log)."""
+    from serial.tools import list_ports
+
+    ports = [p for p in list_ports.comports()
+             if p.vid == USB_VID and p.pid == RECEIVER_PID]
+    # Linux and macOS give "...:1.0" for interface 0; Windows gives
+    # "...:x.2" for interface 2 but no location for interface 0. So: the
+    # port whose location names interface 0, or names no interface.
+    def interface(p) -> int | None:
+        loc = p.location or ""
+        tail = loc.rsplit(".", 1)[-1] if ":" in loc else ""
+        return int(tail) if tail.isdigit() else None
+
+    relay = [p for p in ports if interface(p) in (0, None)]
+    if not relay:
+        names = ", ".join(f"{p.device} ({p.location})" for p in ports)
+        raise SystemExit("No SISMO receiver relay port found on USB"
+                         + (f" (receiver ports: {names}; give --port)"
+                            if ports else "") + ".")
+    return relay[0].device
+
+
+class Receiver(Link):
+    """A node through the SISMO receiver's relay port: every frame wrapped
+    in an envelope with the node's address (relay_protocol.md 2).
+
+    addr is the node_id the requests go to (0x00 the receiver itself).
+    frames() yields only frames from that address; R_NODE_STATE events are
+    reported on stderr, anything else is skipped."""
+
+    max_frame = 495  # ATT MTU 498 - 3, the receiver's link to the node
+
+    def __init__(self, port: str | None, node: int | None,
+                 timeout: float = 4.0, retries: int = 3):
+        import serial
+
+        super().__init__(timeout, retries)
+        dev = port or find_receiver_port()
+        self.ser = serial.Serial(dev, 115200, timeout=0.05)
+        self.ser.reset_input_buffer()
+        self.buf = bytearray()
+        self.other = 0  # frames for another address, skipped
+        self.addr = ADDR_RECEIVER
+        if node is None:
+            ready = [n["node_id"] for n in receiver_status(self)["nodes"]
+                     if n["link_state"] == 2]
+            if len(ready) != 1:
+                self.close()
+                raise SystemExit(
+                    f"{len(ready)} nodes ready on the receiver "
+                    f"{sorted(ready)}: give --node." if ready else
+                    "No node ready on the receiver.")
+            node = ready[0]
+        self.addr = node
+        self.port = (f"{dev} (receiver)" if node == ADDR_RECEIVER else
+                     f"{dev} via receiver, node {node}")
+
+    def close(self) -> None:
+        self.ser.close()
+
+    def _write(self, frame: bytes) -> None:
+        self.ser.write(envelope_wire(self.addr, frame))
+
+    def frames(self, timeout: float):
+        deadline = time.monotonic() + timeout
+        while True:
+            while (zero := self.buf.find(0)) >= 0:
+                enc = bytes(self.buf[:zero])
+                del self.buf[:zero + 1]
+                if not enc:
+                    continue
+                try:
+                    addr, frame = parse_envelope(enc)
+                except ValueError:
+                    self.bad_frames += 1
+                    continue
+                if addr == ADDR_RECEIVER and frame.id == R_EVT_NODE_STATE:
+                    nid, slot, state, why, _w = struct.unpack(
+                        "<BBBBB", frame.payload)
+                    print(f"[receiver: node {nid} "
+                          f"{'ready' if state == 2 else 'down'}"
+                          f"{f', reason 0x{why:02X}' if state != 2 else ''}]",
+                          file=sys.stderr)
+                    if self.addr == ADDR_RECEIVER:
+                        continue
+                if addr != self.addr:
+                    self.other += 1
+                    continue
+                deadline = time.monotonic() + timeout
+                yield frame
+            if time.monotonic() > deadline:
+                return
+            data = self.ser.read(max(1, self.ser.in_waiting))
+            if data:
+                self.buf += data
+
+    def receiver_request(self, name: str, payload: bytes = b"",
+                         ok_only: bool = True) -> Frame:
+        """A receiver command (addr 0x00, relay_protocol.md 5)."""
+        node, self.addr = self.addr, ADDR_RECEIVER
+        try:
+            return self.request(name, payload, ok_only)
+        finally:
+            self.addr = node
+
+
+def receiver_status(rx: Receiver) -> dict:
+    """R_GET_STATUS, decoded."""
+    p = rx.receiver_request("R_GET_STATUS").payload
+    clock, scanning, count = struct.unpack_from("<BBB", p)
+    nodes = []
+    for i in range(count):
+        (slot, nid, wheel, state, addr, atype, rssi, itv, phy, mtu, fwd,
+         drop, _r) = struct.unpack_from("<BBBB6sBbHBHIIB", p, 3 + 26 * i)
+        nodes.append({"slot": slot, "node_id": nid, "wheel": wheel,
+                      "link_state": state,
+                      "bt_addr": ":".join(f"{b:02X}" for b in addr[::-1]),
+                      "random": bool(atype), "rssi": rssi,
+                      "interval_ms": itv * 1.25, "phy_tx": phy & 0x0F,
+                      "phy_rx": phy >> 4, "mtu": mtu, "forwarded": fwd,
+                      "dropped": drop})
+    off = 3 + 26 * count
+    dups = []
+    for i in range(p[off]):
+        nid, addr, atype = struct.unpack_from("<B6sB", p, off + 1 + 8 * i)
+        dups.append({"node_id": nid,
+                     "bt_addr": ":".join(f"{b:02X}" for b in addr[::-1])})
+    return {"clock_state": clock, "scanning": bool(scanning),
+            "nodes": nodes, "duplicates": dups}
+
+
+def cmd_receiver(rx: Link, args) -> None:
+    if not isinstance(rx, Receiver):
+        raise SystemExit("Add --receiver.")
+    if args.uf2 or args.reboot:
+        name = "R_ENTER_UF2" if args.uf2 else "R_REBOOT"
+        rx.receiver_request(name)
+        print("Receiver rebooting" + (" into the UF2 bootloader (a USB "
+                                      "drive appears)" if args.uf2 else ""))
+        return
+    p = rx.receiver_request("R_GET_VERSION").payload
+    major, minor, patch, proto, extra, git, max_env, max_nodes = (
+        struct.unpack("<BBBB8s8sHB", p))
+    print(f"Receiver    {major}.{minor}.{patch}-{fixed_str(extra)} (git "
+          f"{fixed_str(git)}), relay protocol {proto}, max envelope "
+          f"{max_env} B, up to {max_nodes} nodes")
+    st = receiver_status(rx)
+    print(f"Clock       {CLOCK_STATE.get(st['clock_state'], '?')}, "
+          f"scanning {'yes' if st['scanning'] else 'no'}")
+    if not st["nodes"]:
+        print("Nodes       none connected")
+    for n in st["nodes"]:
+        print(f"Node {n['node_id']:<3}    slot {n['slot']}, "
+              f"{LINK_STATE.get(n['link_state'], '?')}, "
+              f"wheel {WHEEL.get(n['wheel'], n['wheel'])}, {n['bt_addr']}"
+              f"{' (random)' if n['random'] else ''}, RSSI {n['rssi']} dBm, "
+              f"interval {n['interval_ms']:.2f} ms, PHY tx {n['phy_tx']} "
+              f"rx {n['phy_rx']}, MTU {n['mtu']}, events forwarded "
+              f"{n['forwarded']}, dropped {n['dropped']}")
+    for d in st["duplicates"]:
+        print(f"Duplicate   node {d['node_id']} at {d['bt_addr']} (not "
+              "connected)")
 
 
 # ---- Commands -----------------------------------------------------------
@@ -637,8 +841,9 @@ def set_preview(node: Link, cfg: dict) -> None:
 
 
 def cmd_preview(node: Link, args) -> None:
-    if not isinstance(node, BleNode):
-        raise SystemExit("The live preview is sent over BLE only: add --ble.")
+    if not isinstance(node, (BleNode, Receiver)):
+        raise SystemExit("The live preview is sent over BLE only: add --ble "
+                         "or --receiver.")
     cfg = get_preview(node)
     if args.mode is not None:
         cfg["mode"] = PREVIEW_MODE[args.mode]
@@ -1098,9 +1303,20 @@ def main(argv: list[str] | None = None) -> None:
                     help="use BLE instead of USB")
     ap.add_argument("--ble-name", help="BLE: advertised name (e.g. SISMO-1) or "
                     "address (default: first SISMO node found)")
+    ap.add_argument("--receiver", action="store_true",
+                    help="go through the SISMO receiver (USB relay port)")
+    ap.add_argument("--node", type=int, dest="via_node", metavar="NODE",
+                    help="receiver: node ID to talk to (default: the only "
+                         "ready node)")
     ap.add_argument("--timeout", type=float, default=4.0,
                     help="seconds to wait for an answer (default 4)")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("receiver", help="receiver version, status and "
+                       "nodes (with --receiver)")
+    p.add_argument("--reboot", action="store_true", help="reboot it")
+    p.add_argument("--uf2", action="store_true",
+                   help="reboot it into the UF2 bootloader")
 
     sub.add_parser("info", help="firmware, state, config, temperature")
     sub.add_parser("status", help="recording state")
@@ -1156,9 +1372,16 @@ def main(argv: list[str] | None = None) -> None:
         cmd_export(args)
         return
 
-    if args.ble:
-        node: Link = BleNode(args.ble_name, timeout=args.timeout,
-                             preview=(args.cmd == "preview"))
+    if args.cmd == "receiver":
+        args.receiver = True
+    if args.receiver:
+        node: Link = Receiver(
+            args.port,
+            ADDR_RECEIVER if args.cmd == "receiver" else args.via_node,
+            timeout=args.timeout)
+    elif args.ble:
+        node = BleNode(args.ble_name, timeout=args.timeout,
+                       preview=(args.cmd == "preview"))
     else:
         node = Node(args.port, timeout=args.timeout)
     try:
@@ -1166,8 +1389,8 @@ def main(argv: list[str] | None = None) -> None:
          "start": cmd_start, "stop": cmd_stop, "config": cmd_config,
          "selftest": cmd_selftest, "erase": cmd_erase,
          "erase-all": cmd_erase_all, "reboot": cmd_reboot,
-         "download": cmd_download, "preview": cmd_preview}[args.cmd](
-             node, args)
+         "download": cmd_download, "preview": cmd_preview,
+         "receiver": cmd_receiver}[args.cmd](node, args)
     except ProtocolError as exc:
         raise SystemExit(str(exc)) from None
     finally:
