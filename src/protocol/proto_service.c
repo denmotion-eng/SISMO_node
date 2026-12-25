@@ -127,11 +127,13 @@ static uint32_t prv_random32(void *ctx)
     return sys_rand32_get();
 }
 
+/* GET_TIME and session start times: the sample clock (HFXO timer), the
+ * same base as block and preview times, not the uptime clock (LFXO), which
+ * drifts from it (handoff.md section 11, 2026-12-25). */
 static int64_t prv_now_us(void *ctx, bool *synced)
 {
     (void)ctx;
-    return timebase_from_local(
-        (int64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks()), synced);
+    return timebase_from_local(sampling_local_us(), synced);
 }
 
 static int32_t prv_sampling_start(void *ctx, uint16_t rate_hz, uint8_t range)

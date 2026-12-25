@@ -75,6 +75,13 @@ int32_t sampling_configure(uint16_t rate_hz, uint8_t range);
 /** Read the ADXL313 IDs (self-test), done by the sampling thread. */
 int32_t sampling_read_id(adxl313_id_t *id);
 
+/**
+ * Now, in local microseconds since boot, on the clock of the sample
+ * timestamps (the HFXO timer): what GET_TIME reports. Any thread.
+ * Before the timestamp timer runs, the uptime clock.
+ */
+int64_t sampling_local_us(void);
+
 /** Largest number of samples in one chunk handed to the sink. */
 #define SAMPLING_CHUNK_MAX  (24U)
 

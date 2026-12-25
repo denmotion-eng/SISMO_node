@@ -438,6 +438,11 @@ Response:
 | i32 | `last_correction_us` | |
 | u32 | `ms_since_sync` | |
 
+`now_us` is on the same time base as the sample timestamps (TIMER2 on the HFXO, through
+`timebase_from_local()`), and so is a session's `start_us`. Before 2026-12-25 it read the
+uptime clock (LFXO), which drifts from the sample times by about 15 ppm (2.0 s after 38 h
+measured); see handoff.md section 11.
+
 ### 5.6 Maintenance
 
 **`REBOOT` (0x60)**: request empty. The node answers `OK`, closes any

@@ -87,6 +87,7 @@ static uint16_t          s_rate_hz = 3200U;
 static uint8_t           s_range;
 static uint32_t          s_timer0;  /* timer value at the time reference */
 static int64_t           s_up0_us;  /* uptime at that moment, us         */
+static volatile bool     s_ts_ok;   /* the timestamp timer runs           */
 
 /* Requests run by the sampling thread, so the SPI sequence and the timing
  * state stay in one thread. One request at a time (s_req_lock). */
@@ -599,6 +600,7 @@ int32_t sampling_start(adxl313_odr_t odr, adxl313_range_t range)
         else
         {
             ts_capture_ref(&s_timer0, &s_up0_us);
+            s_ts_ok = true;
         }
     }
     else
@@ -688,6 +690,26 @@ int32_t sampling_configure(uint16_t rate_hz, uint8_t range)
     (void)k_mutex_unlock(&s_req_lock);
 
     return rc;
+}
+
+int64_t sampling_local_us(void)
+{
+    int64_t up_us = (int64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks());
+    int64_t t;
+
+    if (!s_ts_ok)
+    {
+        t = up_us;
+    }
+    else
+    {
+        /* The timer gives the exact count since the reference; the uptime
+         * (about 15 ppm off) only picks its 71.6 min wrap. Same arithmetic
+         * as the edge chain in the sampling thread: timer - s_timer0. */
+        t = s_up0_us +
+            timebase_extend_us(up_us - s_up0_us, ts_capture_now() - s_timer0);
+    }
+    return t;
 }
 
 int32_t sampling_read_id(adxl313_id_t *id)

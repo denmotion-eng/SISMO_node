@@ -162,6 +162,23 @@ SISMO_node/
   - The receiver locks to GPS before the drive and stops correcting from GPS while a recording runs, so two loops never run on top of each other.
   - Optional, decide after measuring drift: in track, the node logs its beacon pairs (local time, receiver time) so the PC tool can refine the timing over the whole drive (small log format addition).
   - All numbers are starting values, to measure in R6.
+- **One clock for every node time (decided and corrected 2026-12-25).** `GET_TIME` used to
+  read the node's uptime clock (`k_uptime_ticks`, LFXO), while every sample timestamp (flash
+  blocks, preview) comes from TIMER2 on the HFXO, started from the uptime at boot. The two drift
+  apart: measured 2026-12-25 on SISMO-1 through SISMO_web, `GET_TIME` was 2.0 s ahead of the
+  sample times after 38 h of uptime (about 15 ppm, in line with the 14 ppm LFXO↔HFXO figure in
+  SISMO_receiver `docs/clocks.md` §1).
+  - Decision: `GET_TIME`, session start times and the sync code (`SYNC_BEACON`, step 9) use the
+    sample clock, through `timebase_from_local()`, so every node time the central sees is on the
+    same base as the data. The LFXO↔HFXO tie of `docs/clocks.md` §6 (a) stays the way BLE anchor
+    times reach that base.
+  - Corrected: `sampling_local_us()` (`src/sampling/sampling.c`) reads TIMER2 and uses the
+    uptime only to pick its 71.6 min wrap (`timebase_extend_us()`, host-tested in
+    `tests/timebase`); `prv_now_us()` in `src/protocol/proto_service.c` calls it.
+  - Measured after the fix (DK, SISMO_web, 4 readings): `GET_TIME` round trip 31–60 ms; it now
+    differs from the preview-based offset by only the preview's own delay, −100 to −125 ms
+    (filtering, batching, BLE). So `GET_TIME` (± half its round trip) is the reference for
+    putting flash data on UTC; the preview offset is late by that delay.
 - Charger chip (affects battery commands and power management). Bench setup uses the Adafruit 4755 (BQ24074) breakout.
 - Whether to fit the optional humidity sensor (SHT40) for leak detection.
 - Final module (MDBT53-DB-40, BT40F or assembled board): affects the board overlay only.
