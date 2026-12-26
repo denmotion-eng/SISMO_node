@@ -24,6 +24,7 @@
 
 #include "adxl313.h"
 #include "adxl313_port_zephyr.h"
+#include "samp_check.h"
 #include "sampling.h"
 #include "timebase.h"
 #include "ts_capture.h"
@@ -139,9 +140,10 @@ static int64_t prv_period_ns(void)
     return t;
 }
 
-/* Hand n samples to the sink, in chunks, first sample at *t_ns. */
+/* Hand n samples to the sink, in chunks, first sample at *t_ns. *lost and
+ * *step go with the first chunk, then are cleared. */
 static void prv_emit(const adxl313_raw_t *buf, uint32_t n, int64_t *t_ns,
-                     int64_t period_ns, uint32_t *lost)
+                     int64_t period_ns, uint32_t *lost, bool *step)
 {
     sampling_chunk_t chunk;
     sampling_sink_t  sink = s_sink;
@@ -161,6 +163,7 @@ static void prv_emit(const adxl313_raw_t *buf, uint32_t n, int64_t *t_ns,
             chunk.t_first_us  = timebase_from_local(*t_ns / SAMPLING_NS_PER_US,
                                                     &chunk.synced);
             chunk.lost_before = *lost;
+            chunk.time_step   = *step;
             chunk.period_ns   = (uint32_t)period_ns;
             chunk.n           = (uint16_t)m;
             (void)memcpy(chunk.s, &buf[done], (size_t)m * sizeof(buf[0]));
@@ -174,6 +177,7 @@ static void prv_emit(const adxl313_raw_t *buf, uint32_t n, int64_t *t_ns,
             }
         }
         *lost  = 0U;
+        *step  = false;
         *t_ns += (int64_t)m * period_ns;
         done  += m;
     }
@@ -188,8 +192,8 @@ static void prv_emit(const adxl313_raw_t *buf, uint32_t n, int64_t *t_ns,
  * Returns samples read, or -1 on a bus error.
  */
 static int32_t prv_drain(uint8_t *max_entries, uint32_t *redrains,
-                         int64_t *t_ns, uint32_t *lost, bool emit,
-                         uint32_t *t_end)
+                         int64_t *t_ns, uint32_t *lost, bool *step,
+                         bool emit, uint32_t *t_end)
 {
     adxl313_status_t st;
     uint8_t          entries = 0U;
@@ -216,7 +220,7 @@ static int32_t prv_drain(uint8_t *max_entries, uint32_t *redrains,
         }
         if (emit)
         {
-            prv_emit(s_fifo_buf, (uint32_t)n, t_ns, period, lost);
+            prv_emit(s_fifo_buf, (uint32_t)n, t_ns, period, lost, step);
         }
         if (n > 0U)
         {
@@ -340,9 +344,12 @@ static void prv_thread(void *p1, void *p2, void *p3)
     int64_t      t_ns     = 0;    /* time of the next sample to read    */
     int64_t      next_ns  = 0;    /* predicted from the previous drain  */
     int64_t      period;
-    int64_t      diff;
+    int64_t      diff     = 0;
     uint32_t     lost     = 0U;
     uint32_t     lost_now = 0U;
+    bool         step     = false;
+    bool         step_now = false;
+    samp_check_t chk;
     bool         have_diff = false;
     int32_t      diff_us;
     uint8_t      src      = 0U;
@@ -430,22 +437,25 @@ static void prv_thread(void *p1, void *p2, void *p3)
             t_ns = next_ns;  /* missed edge: continue the previous drain */
         }
 
-        /* Samples missing between the previous drain and this one. */
+        /* Samples missing between the previous drain and this one, or a
+         * step back: more samples counted than time allows. The edge time
+         * is kept either way, and the block restarts at it. */
         lost      = 0U;
+        step      = false;
         have_diff = false;
         if (have_next && have_ref)
         {
             diff      = t_ns - next_ns;
             have_diff = true;
-            if ((((src & ADXL313_INT_OVERRUN) != 0U) && (diff > (period / 2))) ||
-                (diff > ((3 * period) / 2)))
-            {
-                lost = (uint32_t)((diff + (period / 2)) / period);
-            }
+            samp_check_drain(diff, period, (src & ADXL313_INT_OVERRUN) != 0U,
+                             &chk);
+            lost = chk.lost;
+            step = chk.step;
         }
 
-        lost_now = lost;  /* prv_emit() clears lost once it is passed on */
-        got = prv_drain(&max_ent, &redrains, &t_ns, &lost, primed,
+        lost_now = lost;  /* prv_emit() clears lost and step once passed on */
+        step_now = step;
+        got = prv_drain(&max_ent, &redrains, &t_ns, &lost, &step, primed,
                         &drain_end);
         have_end = (got >= 0);
         next_ns   = t_ns;
@@ -500,6 +510,10 @@ static void prv_thread(void *p1, void *p2, void *p3)
                 {
                     s_stats.lost_events++;
                 }
+                if (step_now)
+                {
+                    s_stats.time_steps++;
+                }
                 if (have_diff)
                 {
                     diff_us = (int32_t)(diff / SAMPLING_NS_PER_US);
@@ -529,6 +543,13 @@ static void prv_thread(void *p1, void *p2, void *p3)
         redrains            = 0U;
         s_stats.queue_drops = s_queue_drops;
         k_spin_unlock(&s_stats_lock, key);
+
+        if (step_now && primed && have_ref && (got >= 0))
+        {
+            LOG_WRN("time step back %d us (%d periods), INT_SOURCE 0x%02x, "
+                    "%d samples read", (int)(diff / SAMPLING_NS_PER_US),
+                    (int)(diff / period), (unsigned int)src, (int)got);
+        }
     }
 }
 

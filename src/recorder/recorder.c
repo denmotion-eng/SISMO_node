@@ -44,6 +44,7 @@ static log_flash_t       s_flash;
 static log_store_t       s_store;
 static atomic_t          s_accept;        /* sink queues chunks          */
 static uint32_t          s_pending_lost;  /* sink side only              */
+static bool              s_pending_step;  /* sink side only              */
 static int64_t           s_stop_after_us; /* duration; 0: until stopped  */
 static int64_t           s_t_start_us;    /* first chunk time            */
 static bool              s_have_start;
@@ -71,10 +72,12 @@ static void prv_sink(const sampling_chunk_t *chunk)
 
     c = *chunk;
     c.lost_before += s_pending_lost;
+    c.time_step    = c.time_step || s_pending_step;
 
     if (k_msgq_put(&s_chunk_q, &c, K_NO_WAIT) == 0)
     {
         s_pending_lost = 0U;
+        s_pending_step = false;
         used = k_msgq_num_used_get(&s_chunk_q);
         key  = k_spin_lock(&s_st_lock);
         if (used > s_status.queue_max)
@@ -87,6 +90,7 @@ static void prv_sink(const sampling_chunk_t *chunk)
     {
         /* Queue full: these samples are lost, recorded as a gap later. */
         s_pending_lost += (uint32_t)chunk->n;
+        s_pending_step  = s_pending_step || chunk->time_step;
         key = k_spin_lock(&s_st_lock);
         s_status.dropped += (uint32_t)chunk->n;
         k_spin_unlock(&s_st_lock, key);
@@ -179,7 +183,9 @@ static void prv_store_chunk(const sampling_chunk_t *c)
         s_have_start = true;
     }
 
-    if (c->lost_before > 0U)
+    /* Lost samples, or a time step back (GAP with 0 lost): close the block
+     * so the next one starts at this chunk's time. */
+    if ((c->lost_before > 0U) || c->time_step)
     {
         rc = log_store_gap(&s_store, c->lost_before);
     }
@@ -400,6 +406,7 @@ int32_t recorder_start(uint32_t duration_s, const char *name,
         {
         }
         s_pending_lost = 0U;
+        s_pending_step = false;
         /* Duration in sensor time, not nominal samples: the ADXL313 runs
          * about 3 % fast (step 5). */
         s_stop_after_us = (int64_t)duration_s * 1000000LL;

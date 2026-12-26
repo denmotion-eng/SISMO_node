@@ -30,6 +30,7 @@ target_sources(app PRIVATE
     src/dsp/dsp_decim.c
     src/dsp/dsp_spectrum.c
     src/sampling/sampling.c
+    src/sampling/samp_check.c
     src/sampling/ts_capture.c
     src/log/log_flash_zephyr.c
     src/recorder/recorder.c

@@ -285,6 +285,38 @@ ZTEST(log, test_gap_starts_new_block)
     zassert_equal(g_store.gap_count, 1U, "gap count");
 }
 
+/* A time step back (handoff step 5 fix, SISMO-1 session 14): the block
+ * closes, the next one starts at the edge time with GAP and no index jump. */
+ZTEST(log, test_time_step_gap_with_zero_lost)
+{
+    log_block_hdr_t h;
+    log_sample_t    smp[16];
+    int64_t         t_step = time_of(100U - 8U);  /* 8 periods back */
+    uint32_t        k;
+
+    for (k = 0U; k < 16U; k++)
+    {
+        smp[k] = sample_of(100U + k);
+    }
+    (void)start(1U);
+    zassert_equal(append(0U, 100U), LOG_OK, "append");
+    zassert_equal(log_store_gap(&g_store, 0U), LOG_OK, "gap, 0 lost");
+    zassert_equal(log_store_append(&g_store, smp, 16U, t_step, false),
+                  LOG_OK, "append after step");
+    zassert_equal(log_store_stop(&g_store, 0U), LOG_OK, "stop");
+
+    zassert_equal(check_block(0U, &h), LOG_OK, "b0");
+    zassert_equal(h.sample_count, 100U, "closed at the step");
+    zassert_equal(h.flags & LOG_FLAG_GAP, 0U, "no gap flag");
+
+    zassert_equal(check_block(1U, &h), LOG_OK, "b1");
+    zassert_true((h.flags & LOG_FLAG_GAP) != 0U, "gap flag");
+    zassert_equal(h.sample_index, 100U, "no index jump");
+    zassert_equal(h.t0_us, t_step, "t0 is the edge time");
+    zassert_equal(h.sample_count, 16U, "samples");
+    zassert_equal(g_store.gap_count, 1U, "gap count");
+}
+
 /* ---- Recovery ---------------------------------------------------------- */
 
 ZTEST(log, test_reset_mid_recording_recovers)

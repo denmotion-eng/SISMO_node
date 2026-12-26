@@ -45,6 +45,7 @@ typedef struct
     uint32_t      lost;         /**< Samples estimated lost (overruns)    */
     uint32_t      lost_events;  /**< Drains that reported a loss          */
     uint32_t      stale_edges;  /**< Edges captured during a drain        */
+    uint32_t      time_steps;   /**< Edge time earlier than predicted     */
     int32_t       diff_min_us;  /**< Edge time minus predicted, minimum   */
     int32_t       diff_max_us;  /**< Edge time minus predicted, maximum   */
     adxl313_raw_t last;         /**< Most recent sample (raw counts)      */
@@ -90,6 +91,7 @@ typedef struct
 {
     int64_t       t_first_us;   /**< Time of s[0], log time base           */
     uint32_t      lost_before;  /**< Samples lost just before s[0]         */
+    bool          time_step;    /**< Time restarts at s[0] (GAP, 0 lost)   */
     uint32_t      period_ns;    /**< Measured sample period                */
     uint16_t      n;            /**< Samples in s[]                        */
     bool          synced;       /**< t_first_us is on the synced base      */

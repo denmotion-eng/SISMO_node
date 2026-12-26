@@ -423,9 +423,10 @@ static int cmd_samp_status(const struct shell *sh, size_t argc, char **argv)
                 s.edges, (unsigned long long)s.samples,
                 (unsigned int)(mhz / 1000U), (unsigned int)(mhz % 1000U),
                 s.overruns, s.lost, s.missed_edges, s.max_entries);
-    shell_print(sh, "loss events %u, stale edges %u, edge minus predicted "
-                "%d .. %d us", s.lost_events, s.stale_edges,
-                (int)s.diff_min_us, (int)s.diff_max_us);
+    shell_print(sh, "loss events %u, stale edges %u, time steps %u, "
+                "edge minus predicted %d .. %d us", s.lost_events,
+                s.stale_edges, s.time_steps, (int)s.diff_min_us,
+                (int)s.diff_max_us);
     return 0;
 }
 

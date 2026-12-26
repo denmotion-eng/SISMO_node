@@ -113,7 +113,8 @@ static void prv_thread(void *p1, void *p2, void *p3)
             gen = now_gen;
             prv_configure(&cfg);
         }
-        gap = (atomic_set(&s_gap, 0) != 0) || (c.lost_before > 0U);
+        gap = (atomic_set(&s_gap, 0) != 0) || (c.lost_before > 0U) ||
+              c.time_step;
         pv_push(&s_pv, (const int16_t *)(const void *)c.s, c.n,
                 c.t_first_us, c.period_ns, gap, ble_transport_max_frame(),
                 prv_emit, NULL);

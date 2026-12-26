@@ -77,7 +77,7 @@ static void prv_check_report(const sampling_stats_t *s)
         (((int64_t)lf - (int64_t)hf) * 1000000) / (int64_t)hf;
     bool     ok  = (s->overruns == 0U) && (s->queue_drops == 0U) &&
                    (s->bus_errors == 0U) && (s->missed_edges == 0U) &&
-                   (s->max_entries < MAIN_FIFO_FULL) && (s->edges > 1U);
+                   (s->time_steps == 0U) && (s->max_entries < MAIN_FIFO_FULL) && (s->edges > 1U);
 
     LOG_INF("RATE %u.%03u Hz (HFXO timer), %u.%03u Hz (LFXO clock), "
             "diff %d ppm, over %u samples / %u us",
@@ -86,9 +86,9 @@ static void prv_check_report(const sampling_stats_t *s)
             (int)ppm, (unsigned int)s->rate_samples,
             (unsigned int)s->rate_span_us);
     LOG_INF("LOSS CHECK %s: overruns %u, queue drops %u, bus errors %u, "
-            "missed edges %u, max FIFO entries %u",
+            "missed edges %u, time steps %u, max FIFO entries %u",
             ok ? "PASS" : "FAIL", s->overruns, s->queue_drops,
-            s->bus_errors, s->missed_edges, s->max_entries);
+            s->bus_errors, s->missed_edges, s->time_steps, s->max_entries);
 }
 
 int main(void)

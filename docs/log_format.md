@@ -82,7 +82,7 @@ leaves those bytes at 0xFF.
 | --- | --- | --- |
 | 0 | `TIME_SYNCED` | `t0_us` is on the shared, synced time base. Clear: node-local time |
 | 1 | `SESSION_END` | Last block of the session (written by Stop or on duration end) |
-| 2 | `GAP` | Samples were lost just before this block (ADXL313 FIFO overrun or full RAM buffer); `sample_index` tells how many |
+| 2 | `GAP` | The previous block was closed early: samples were lost just before this block (ADXL313 FIFO overrun or full RAM buffer), and `sample_index` tells how many; or, with no `sample_index` jump, the time stepped back (section 3.3) |
 | 3–15 | — | 0 |
 
 ### 3.3 Time base
@@ -105,7 +105,19 @@ gap but does not shift the times of the others.
 
 The node computes `t0_us` from the INT1 watermark time, minus the samples
 already in the FIFO. Each block re-anchors the time every 0.21 s, so the
-ADXL313's rate tolerance does not accumulate. How the time gets synced is
+ADXL313's rate tolerance does not accumulate.
+
+**Time step back (2026-12-26).** Each FIFO drain is timed from its INT1
+edge (first sample = edge − 15 periods). The node also predicts that time
+by counting the samples read since the previous drain. When the edge time
+is more than half a period *earlier* than the prediction, with no overrun,
+more samples were counted than time allows (most likely a bad FIFO read).
+The node keeps the edge time, closes the block, and starts the next one at
+that time with `GAP` set and no `sample_index` jump (seen once: SISMO-1
+session 14, block 7, about 8 periods). The readers need no change: they
+interpolate between the two block times, which spreads that error over the
+short block that was closed, and later blocks are timed correctly. The
+samples of that block next to the bad read stay in the log as read. How the time gets synced is
 step 9 and open (**D-1**).
 
 ### 3.4 Samples
