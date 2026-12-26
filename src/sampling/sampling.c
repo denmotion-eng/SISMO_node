@@ -448,7 +448,7 @@ static void prv_thread(void *p1, void *p2, void *p3)
             diff      = t_ns - next_ns;
             have_diff = true;
             samp_check_drain(diff, period, (src & ADXL313_INT_OVERRUN) != 0U,
-                             &chk);
+                             s_stats.rate_samples > 0U, &chk);
             lost = chk.lost;
             step = chk.step;
         }

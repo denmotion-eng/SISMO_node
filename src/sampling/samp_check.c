@@ -8,7 +8,7 @@
 #include "samp_check.h"
 
 void samp_check_drain(int64_t diff_ns, int64_t period_ns, bool overrun,
-                      samp_check_t *out)
+                      bool measured, samp_check_t *out)
 {
     if (out == NULL)
     {
@@ -26,7 +26,7 @@ void samp_check_drain(int64_t diff_ns, int64_t period_ns, bool overrun,
     {
         out->lost = (uint32_t)((diff_ns + (period_ns / 2)) / period_ns);
     }
-    else if ((!overrun) && (diff_ns < -(period_ns / 2)))
+    else if ((!overrun) && measured && (diff_ns < -(period_ns / 2)))
     {
         out->step = true;
     }

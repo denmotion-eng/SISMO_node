@@ -22,7 +22,7 @@ static samp_check_t prv_check(int64_t diff_ns, bool overrun)
 
     r.lost = 99U;
     r.step = true;
-    samp_check_drain(diff_ns, P, overrun, &r);
+    samp_check_drain(diff_ns, P, overrun, true, &r);
     return r;
 }
 
@@ -81,14 +81,30 @@ ZTEST(samp_check, test_overrun_never_steps)
     zassert_equal(r.lost, 0U, "no loss");
 }
 
+ZTEST(samp_check, test_no_step_before_the_period_is_measured)
+{
+    /* Boot, nominal period 312.5 us: 17 samples predict 155 us late. */
+    samp_check_t r;
+
+    r.lost = 5U;
+    r.step = true;
+    samp_check_drain(-155000LL, 312500LL, false, false, &r);
+    zassert_false(r.step, "nominal period: no step");
+    zassert_equal(r.lost, 0U, "no loss");
+    samp_check_drain(-8LL * P, P, false, false, &r);
+    zassert_false(r.step, "not measured: no step");
+    samp_check_drain(3LL * P, P, false, false, &r);
+    zassert_equal(r.lost, 3U, "losses still counted");
+}
+
 ZTEST(samp_check, test_bad_arguments)
 {
     samp_check_t r;
 
     r.lost = 5U;
     r.step = true;
-    samp_check_drain(-8LL * P, 0LL, false, &r);
+    samp_check_drain(-8LL * P, 0LL, false, true, &r);
     zassert_equal(r.lost, 0U, "period 0: lost");
     zassert_false(r.step, "period 0: step");
-    samp_check_drain(0LL, P, false, NULL);  /* must not crash */
+    samp_check_drain(0LL, P, false, true, NULL);  /* must not crash */
 }
