@@ -117,7 +117,25 @@ that time with `GAP` set and no `sample_index` jump (seen once: SISMO-1
 session 14, block 7, about 8 periods). The readers need no change: they
 interpolate between the two block times, which spreads that error over the
 short block that was closed, and later blocks are timed correctly. The
-samples of that block next to the bad read stay in the log as read. How the time gets synced is
+samples of that block next to the bad read stay in the log as read.
+
+**Stale INT1 edges (measured 2026-12-26, not a timing problem).** On the
+DK at 3296 Hz, INT1 rises a second time during almost every drain: about
+one stale edge per drain, with or without a BLE connection (6 575 in 6 576
+drains connected, 6 571 in 6 572 advertising). Likely cause, not measured:
+the first FIFO read takes the count from 16 to 15, and the next sample
+(303 µs after the edge) brings it back to 16 before the second read, so
+the time from edge to second read is over one period. The edge time is
+latched in hardware (GPIOTE → DPPI → TIMER2), so CPU load does not change
+it; an edge earlier than the end of the drain is ignored, and its samples
+are timed by the next real edge. One rare case remains: if the interrupt of
+a real edge were delayed by more than one period, the stale edge would
+overwrite the single capture register and that drain would be timed one
+period late; the next edge then steps back and the time-step check above
+closes the block, so the error lasts one drain. Not seen so far (largest
+edge minus predicted: +2 µs over 2.2 million samples). Open, if it matters
+later: the cost of two interrupts and wake-ups per drain, and the time one
+SPI transaction takes (it sets how much CPU the drains use). How the time gets synced is
 step 9 and open (**D-1**).
 
 ### 3.4 Samples
