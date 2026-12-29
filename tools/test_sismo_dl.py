@@ -276,3 +276,17 @@ def test_receiver_scan_result():
     assert (r["rssi"], r["node_id"], r["name"]) == (-42, 3, "SISMO-3")
     assert (r["connected"], r["listed"], r["duplicate"]) == (False, True,
                                                              True)
+
+
+def test_receiver_node_state_5_and_6_bytes():
+    # SISMO_receiver relay_protocol.md 5.1: R_NODE_STATE is 5 bytes in relay
+    # protocol 1 (R4, R5) and 6 from protocol 2 (R6, u8 sync_state, RP-14).
+    old = s.parse_node_state(bytes([3, 1, 0, 0x08, 2]))
+    assert (old["node_id"], old["slot"], old["link_state"]) == (3, 1, 0)
+    assert (old["reason"], old["wheel"], old["sync_state"]) == (0x08, 2, None)
+    new = s.parse_node_state(bytes([3, 1, 2, 0, 2, 2]))
+    assert (new["link_state"], new["sync_state"]) == (2, 2)
+    later = s.parse_node_state(bytes([3, 1, 2, 0, 2, 0xFF, 0x55]))
+    assert later["sync_state"] == 0xFF
+    with pytest.raises(ValueError):
+        s.parse_node_state(bytes([3, 1, 2, 0]))

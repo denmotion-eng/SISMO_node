@@ -96,6 +96,9 @@ R_EVT_SCAN_RESULT = 0xF1
 LINK_STATE = {0: "connecting", 1: "setting up", 2: "ready"}
 CLOCK_STATE = {0: "not set", 1: "locking", 2: "locked", 3: "holding",
                4: "free-running"}
+# Node GET_TIME sync_state, as the receiver reports it (relay protocol 2,
+# SISMO_receiver relay_protocol.md RP-14); 0xFF = not read yet.
+SYNC_STATE = {0: "not synced", 1: "acquiring", 2: "locked", 0xFF: "unknown"}
 
 # ---- Log format constants (docs/log_format.md) ---------------------------
 
@@ -490,11 +493,15 @@ class Receiver(Link):
                     self.bad_frames += 1
                     continue
                 if addr == ADDR_RECEIVER and frame.id == R_EVT_NODE_STATE:
-                    nid, slot, state, why, _w = struct.unpack(
-                        "<BBBBB", frame.payload)
-                    print(f"[receiver: node {nid} "
-                          f"{'ready' if state == 2 else 'down'}"
-                          f"{f', reason 0x{why:02X}' if state != 2 else ''}]",
+                    ev = parse_node_state(frame.payload)
+                    if ev["link_state"] != 2:
+                        note = f"down, reason 0x{ev['reason']:02X}"
+                    elif ev["sync_state"] is None:
+                        note = "ready"
+                    else:
+                        sync = ev["sync_state"]
+                        note = f"ready, {SYNC_STATE.get(sync, sync)}"
+                    print(f"[receiver: node {ev['node_id']} {note}]",
                           file=sys.stderr)
                     if self.addr == ADDR_RECEIVER:
                         continue
@@ -519,21 +526,39 @@ class Receiver(Link):
             self.addr = node
 
 
+def parse_node_state(p: bytes) -> dict:
+    """R_NODE_STATE payload (SISMO_receiver relay_protocol.md 5.1).
+
+    Relay protocol 1 (receiver R4, R5) sends 5 bytes; protocol 2 (R6) adds
+    u8 sync_state (RP-14). sync_state is None in the 5-byte form; bytes
+    past the known fields are ignored, so a later addition does not break.
+    """
+    if len(p) < 5:
+        raise ValueError(f"R_NODE_STATE too short: {len(p)} bytes")
+    nid, slot, state, why, wheel = struct.unpack_from("<BBBBB", p)
+    return {"node_id": nid, "slot": slot, "link_state": state,
+            "reason": why, "wheel": wheel,
+            "sync_state": p[5] if len(p) >= 6 else None}
+
+
 def receiver_status(rx: Receiver) -> dict:
     """R_GET_STATUS, decoded."""
     p = rx.receiver_request("R_GET_STATUS").payload
     clock, scanning, count = struct.unpack_from("<BBB", p)
     nodes = []
     for i in range(count):
+        # The last byte was reserved (0) in relay protocol 1 and is the
+        # node's sync_state from protocol 2 (RP-14); 0 reads as not synced,
+        # which was true before R6 anyway.
         (slot, nid, wheel, state, addr, atype, rssi, itv, phy, mtu, fwd,
-         drop, _r) = struct.unpack_from("<BBBB6sBbHBHIIB", p, 3 + 26 * i)
+         drop, sync) = struct.unpack_from("<BBBB6sBbHBHIIB", p, 3 + 26 * i)
         nodes.append({"slot": slot, "node_id": nid, "wheel": wheel,
                       "link_state": state,
                       "bt_addr": ":".join(f"{b:02X}" for b in addr[::-1]),
                       "random": bool(atype), "rssi": rssi,
                       "interval_ms": itv * 1.25, "phy_tx": phy & 0x0F,
                       "phy_rx": phy >> 4, "mtu": mtu, "forwarded": fwd,
-                      "dropped": drop})
+                      "dropped": drop, "sync_state": sync})
     off = 3 + 26 * count
     dups = []
     for i in range(p[off]):
@@ -615,7 +640,8 @@ def cmd_receiver(rx: Link, args) -> None:
               f"{' (random)' if n['random'] else ''}, RSSI {n['rssi']} dBm, "
               f"interval {n['interval_ms']:.2f} ms, PHY tx {n['phy_tx']} "
               f"rx {n['phy_rx']}, MTU {n['mtu']}, events forwarded "
-              f"{n['forwarded']}, dropped {n['dropped']}")
+              f"{n['forwarded']}, dropped {n['dropped']}, "
+              f"sync {SYNC_STATE.get(n['sync_state'], n['sync_state'])}")
     for d in st["duplicates"]:
         print(f"Duplicate   node {d['node_id']} at {d['bt_addr']} (not "
               "connected)")

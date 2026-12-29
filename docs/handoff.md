@@ -196,10 +196,11 @@ SISMO_node/
     - The receiver reads every node's `GET_TIME` every 2 s for `sync_state`, and sends
       `REC_START_ALL` to every node only when all are locked (SISMO_receiver
       `relay_protocol.md` RP-14). No node change, but `GET_TIME` `sync_state` must be right.
-  - **PC tool (`tools/sismo_dl.py`):** `R_NODE_STATE` grows to 6 bytes (u8 `sync_state` added,
-    relay protocol version 2 from R6); the receiver mode reads it with
-    `struct.unpack("<BBBBB", ...)`, which then fails. Read the first 5 bytes, and the 6th when
-    present.
+  - **PC tool (`tools/sismo_dl.py`), done 2026-12-28:** `R_NODE_STATE` grows to 6 bytes (u8
+    `sync_state` added, relay protocol version 2 from R6). `parse_node_state()` now reads both
+    forms (`sync_state` None in the 5-byte one) and ignores later bytes; the event line shows the
+    sync state, and `receiver` status shows each node's `sync_state` from the `R_GET_STATUS`
+    node entry (the byte reserved in protocol 1). Host test `test_receiver_node_state_5_and_6_bytes`.
 - **One clock for every node time (decided and corrected 2026-12-25).** `GET_TIME` used to
   read the node's uptime clock (`k_uptime_ticks`, LFXO), while every sample timestamp (flash
   blocks, preview) comes from TIMER2 on the HFXO, started from the uptime at boot. The two drift
