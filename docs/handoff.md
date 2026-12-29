@@ -140,7 +140,7 @@ SISMO_node/
 6. **Logging to the DK's onboard QSPI flash** (MX25R64, 8 MB: 7.2 min at 3200 Hz). Full sessions, recovery after a reset mid-recording. Skip erasing blocks that already read blank, erase in 64 KB blocks where possible, erase ahead while idle, and measure erase times (RD-2). Add the never-reused session ID counter to the index header and update `docs/log_format.md` 5.1 (RD-3). Keep the flash backend swappable for the W25Q512JV (4-byte addressing) later.
 7. **USB CDC-ACM transport.** Commands and bulk session download from a small Python PC tool (`tools/sismo_dl.py`) that checks CRCs, gives each sample its own time by interpolating between block timestamps (not from one fitted rate: the sensor rate wanders, RD-4 amendment), resamples nodes onto a common time grid, reports each node's fitted rate as a diagnostic, and exports CSV and the SISMO_web replay format (RD-4).
 8. **BLE transport.** GATT service: command write, response notify, preview notify, bulk read; 2M PHY, large MTU. Test with nRF Connect for Mobile or a Python `bleak` script.
-9. **Time sync.** Filtered `SYNC_BEACON` over GATT (RD-4), only after a central exists (XIAO nRF52840 receiver project). Measure the real GATT delay and decide the node's behaviour when beacons are missed. Slew the clock correction, never step it, so block timestamps never jump (RD-4 amendment). Tune the clocks before recording, not during it (proposal in §11, receiver step R6). Until then, stub the timestamp source behind an interface so it can be swapped.
+9. **Time sync.** Filtered `SYNC_BEACON` over GATT (RD-4; method D, anchor points, proposed instead with a spike first, §11), only after a central exists (XIAO nRF52840 receiver project). Measure the real GATT delay and decide the node's behaviour when beacons are missed. Slew the clock correction, never step it, so block timestamps never jump (RD-4 amendment). Tune the clocks before recording, not during it (proposal in §11, receiver step R6). Until then, stub the timestamp source behind an interface so it can be swapped.
 10. **MCUboot + DFU** over USB and BLE, with signed images. **BLE security (RD-6):** LE Secure Connections bonding with an accept list. Pairing happens only in a pairing window; after that, only bonded centrals can connect, writes and subscriptions need an encrypted link, and unpairing is a USB command, never BLE. Measure the effect on throughput and reconnect time.
 
 ## 10. Rules for working on this repo
@@ -166,13 +166,49 @@ SISMO_node/
   `docs/timesync.md` (TS-1 to TS-8) and `docs/clocks.md` §3 and §6 (receiver commits `1e71a61` to
   `2fb95a7`). Nothing is changed in this repo yet: `protocol.md` and `log_format.md` change only
   when step 9 builds them.
-  - **Still a proposal (TS-1), to decide here:** sync method D instead of B. The beacon gives the
-    receiver time at the anchor point of a connection event (`event_counter`), as the NCS sample
-    `conn_time_sync` does; the node takes its own anchor of the same event, so the BLE delay no
-    longer matters (a few µs per beacon instead of 0–30 ms). Amends RD-4. Needs the anchor reports
-    on the net core (`BT_CTLR_SDC_CONN_ANCHOR_POINT_REPORT`, `MPSL_TRIGGER_IPC_TASK_ON_RTC_START`
-    in the stock `ipc_radio` image) and the LFXO↔HFXO tie (clocks.md §6). B stays the fallback;
-    a spike first (TS-8).
+  - **Proposed amendment of RD-4 (TS-1, 2026-12-29), for Denis to decide: sync method D
+    instead of B.** Details in SISMO_receiver `docs/timesync.md` §2 and §9 (TS-8) and
+    `docs/clocks.md` §5, §6 and §9.
+    - **The idea.** Every connection event starts at an anchor point that both radios see at the
+      same instant, and both ends number the events the same way. The SoftDevice Controller
+      reports, for each event, its counter and its anchor time on the controller clock (about
+      1 µs). So the beacon describes the past: "event N was at receiver time T". The node looks up
+      its own anchor time of event N and gets an exact pair. How long the beacon took to arrive
+      (queue, next event 0–30 ms, retries, IPC, GATT) no longer matters. B stamps the beacon when
+      the receiver queues it, so all of that delay looks like clock error.
+    - **Why.**
+
+      | | B: stamp at queue (RD-4) | D: stamp the anchor |
+      | --- | --- | --- |
+      | Error per beacon | 0–30 ms (interval) + IPC | About 1–2 µs |
+      | Between two nodes | About 1 ms (RD-4 estimate, never measured) | About 10–20 µs expected; under 100 µs after 60 s without beacons |
+      | Filter on the node | Lower envelope over a long window | Plain line fit; lock in seconds |
+      | Download or interval change | Changes the delay statistics | No effect: matched by event number |
+      | Phase between wheels at 15 Hz | 1 ms = 5.4° | 20 µs = 0.1°: usable if ever wanted |
+
+      Nordic's NCS v3.4.3 sample `conn_time_sync` (nRF52840 and nRF5340 app core) does this and
+      reaches a few µs between a central and its peripherals.
+    - **What it needs on the node.** RD-4 rejected radio beacons (option A) because they needed
+      network-core firmware of our own; D does not:
+      1. the stock `ipc_radio` image with `BT_CTLR_SDC_CONN_ANCHOR_POINT_REPORT` and
+         `MPSL_TRIGGER_IPC_TASK_ON_RTC_START`;
+      2. on the app core, an RTC started with the net core's RTC0 (as the sample's
+         `controller_time_nrf53_app.c`) and a ring of the last few seconds of `(counter,
+         anchor_us)`;
+      3. the tie between the anchor clock (LFXO) and the sample timer TIMER2 (HFXO): an app RTC
+         COMPARE event captures TIMER2 through DPPI, and a line fit over recent pairs (clocks.md
+         §6 (a)). This is the new part: the sample has nothing for it.
+      `SYNC_BEACON` already carries `event_counter` in the decided 20-byte form. The receiver
+      side is small (anchor reports of its links, converted to its UTC clock).
+    - **Proposed order:** a spike first (TS-8, about a day) as the first part of step 9, before
+      building either method. The receiver logs `(counter, anchor_us)` of its link to the DK once
+      a second, and the node logs its own; matched offline, the offset must be a straight line
+      (the crystal difference) with µs scatter. If it is, build D. If not (for example the anchor
+      event does not cross the node's IPC), build B as designed. Either way, measure the result
+      with the wire (TS-6).
+    - **Fallback kept:** B stays possible. `SYNC_BEACON` flags bit 7 marks a queue-time (B)
+      beacon.
+    - Once decided, record it in `docs/review_2026-12-20.md` as an RD-4 amendment.
   - **Decided by Denis, node changes:**
     - `SYNC_BEACON` grows from 12 to 20 bytes: i64 `central_time_us`, u32 `beacon_seq`, u16
       `event_counter`, u8 `epoch` (incremented at each receiver step: drop the sync and acquire
