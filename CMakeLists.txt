@@ -35,6 +35,7 @@ target_sources(app PRIVATE
     src/log/log_flash_zephyr.c
     src/recorder/recorder.c
     src/timesync/timebase.c
+    src/timesync/anchor.c
     src/health/temp_sensor.c
     src/protocol/proto_service.c
     src/transport/usb/usb_transport.c

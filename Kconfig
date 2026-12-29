@@ -54,6 +54,14 @@ config SISMO_USB_MAX_POWER
 
 endif # SISMO_CDC_ACM
 
+config SISMO_ANCHOR_SPIKE_LOG
+	bool "Log connection anchor points (sync spike TS-8)"
+	default n
+	help
+	  Logs the anchor point of every connection event whose counter is a
+	  multiple of 32, with the mirrored controller clock, to match with the
+	  receiver's log offline (step 9, sync method D, spike TS-8).
+
 endmenu
 
 source "Kconfig.zephyr"

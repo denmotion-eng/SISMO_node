@@ -140,7 +140,7 @@ SISMO_node/
 6. **Logging to the DK's onboard QSPI flash** (MX25R64, 8 MB: 7.2 min at 3200 Hz). Full sessions, recovery after a reset mid-recording. Skip erasing blocks that already read blank, erase in 64 KB blocks where possible, erase ahead while idle, and measure erase times (RD-2). Add the never-reused session ID counter to the index header and update `docs/log_format.md` 5.1 (RD-3). Keep the flash backend swappable for the W25Q512JV (4-byte addressing) later.
 7. **USB CDC-ACM transport.** Commands and bulk session download from a small Python PC tool (`tools/sismo_dl.py`) that checks CRCs, gives each sample its own time by interpolating between block timestamps (not from one fitted rate: the sensor rate wanders, RD-4 amendment), resamples nodes onto a common time grid, reports each node's fitted rate as a diagnostic, and exports CSV and the SISMO_web replay format (RD-4).
 8. **BLE transport.** GATT service: command write, response notify, preview notify, bulk read; 2M PHY, large MTU. Test with nRF Connect for Mobile or a Python `bleak` script.
-9. **Time sync.** Filtered `SYNC_BEACON` over GATT (RD-4, amended 2026-12-29: method D, anchor points, after a spike, §11), only after a central exists (XIAO nRF52840 receiver project). Measure the real GATT delay and decide the node's behaviour when beacons are missed. Slew the clock correction, never step it, so block timestamps never jump (RD-4 amendment). Tune the clocks before recording, not during it (proposal in §11, receiver step R6). Until then, stub the timestamp source behind an interface so it can be swapped.
+9. **Time sync.** Filtered `SYNC_BEACON` over GATT (RD-4, amended 2026-12-29: method D, anchor points; spike TS-8 passed 2026-12-29, §11), only after a central exists (XIAO nRF52840 receiver project). Measure the real GATT delay and decide the node's behaviour when beacons are missed. Slew the clock correction, never step it, so block timestamps never jump (RD-4 amendment). Tune the clocks before recording, not during it (proposal in §11, receiver step R6). Until then, stub the timestamp source behind an interface so it can be swapped.
 10. **MCUboot + DFU** over USB and BLE, with signed images. **BLE security (RD-6):** LE Secure Connections bonding with an accept list. Pairing happens only in a pairing window; after that, only bonded centrals can connect, writes and subscriptions need an encrypted link, and unpairing is a USB command, never BLE. Measure the effect on throughput and reconnect time.
 
 ## 10. Rules for working on this repo
@@ -166,8 +166,8 @@ SISMO_node/
   `docs/timesync.md` (TS-1 to TS-8) and `docs/clocks.md` §3 and §6 (receiver commits `1e71a61` to
   `2fb95a7`). Nothing is changed in this repo yet: `protocol.md` and `log_format.md` change only
   when step 9 builds them.
-  - **Proposed amendment of RD-4 (TS-1, 2026-12-29), for Denis to decide: sync method D
-    instead of B.** Details in SISMO_receiver `docs/timesync.md` §2 and §9 (TS-8) and
+  - **Amendment of RD-4 (TS-1), decided by Denis 2026-12-29: sync method D instead of B**
+    (recorded in `docs/review_2026-12-20.md`). Details in SISMO_receiver `docs/timesync.md` §2 and §9 (TS-8) and
     `docs/clocks.md` §5, §6 and §9.
     - **The idea.** Every connection event starts at an anchor point that both radios see at the
       same instant, and both ends number the events the same way. The SoftDevice Controller
@@ -206,9 +206,16 @@ SISMO_node/
       (the crystal difference) with µs scatter. If it is, build D. If not (for example the anchor
       event does not cross the node's IPC), build B as designed. Either way, measure the result
       with the wire (TS-6).
+    - **Spike result (TS-8, 2026-12-29): passed, D is built.** DK node 1 and the XIAO receiver,
+      296 s, 305 events matched by counter (one in 32, 30 ms interval). Receiver anchor minus node
+      anchor is a straight line: residual rms 0.64 µs, worst 1.66 µs (the 1 µs resolution of the
+      reports). The two crystals are 19.52 ppm apart, steady within ±0.02 ppm in 30 s windows,
+      with no measurable curvature over 5 min. The node's RTC0 mirror (cleared over IPC channel 4)
+      reads 558 µs to 2.7 ms after each anchor, never before it, so the mirror works. Code:
+      `src/timesync/anchor.{h,c}`; log option `SISMO_ANCHOR_SPIKE_LOG`, off by default. Not
+      covered, still a risk for step 9: the tie between the mirror (LFXO) and TIMER2 (HFXO).
     - **Fallback kept:** B stays possible. `SYNC_BEACON` flags bit 7 marks a queue-time (B)
       beacon.
-    - Once decided, record it in `docs/review_2026-12-20.md` as an RD-4 amendment.
   - **Decided by Denis, node changes:**
     - `SYNC_BEACON` grows from 12 to 20 bytes: i64 `central_time_us`, u32 `beacon_seq`, u16
       `event_counter`, u8 `epoch` (incremented at each receiver step: drop the sync and acquire

@@ -29,6 +29,7 @@
 #include <zephyr/sys/atomic.h>
 
 #include "ble_transport.h"
+#include "anchor.h"
 
 LOG_MODULE_REGISTER(ble_transport, LOG_LEVEL_INF);
 
@@ -387,6 +388,8 @@ int32_t ble_transport_init(struct k_sem *rx_sem, uint8_t node_id)
         LOG_ERR("Bluetooth enable failed (%d)", rc);
         return (int32_t)rc;
     }
+    /* Anchor point reports (step 9): the node runs on without them. */
+    (void)anchor_init();
     prv_adv_start();
     return 0;
 }
