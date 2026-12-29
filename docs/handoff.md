@@ -162,6 +162,44 @@ SISMO_node/
   - The receiver locks to GPS before the drive and stops correcting from GPS while a recording runs, so two loops never run on top of each other.
   - Optional, decide after measuring drift: in track, the node logs its beacon pairs (local time, receiver time) so the PC tool can refine the timing over the whole drive (small log format addition).
   - All numbers are starting values, to measure in R6.
+- **Proposed by SISMO_receiver R6 (2026-12-28), for step 9.** Details in SISMO_receiver
+  `docs/timesync.md` (TS-1 to TS-8) and `docs/clocks.md` §3 and §6 (receiver commits `1e71a61` to
+  `2fb95a7`). Nothing is changed in this repo yet: `protocol.md` and `log_format.md` change only
+  when step 9 builds them.
+  - **Still a proposal (TS-1), to decide here:** sync method D instead of B. The beacon gives the
+    receiver time at the anchor point of a connection event (`event_counter`), as the NCS sample
+    `conn_time_sync` does; the node takes its own anchor of the same event, so the BLE delay no
+    longer matters (a few µs per beacon instead of 0–30 ms). Amends RD-4. Needs the anchor reports
+    on the net core (`BT_CTLR_SDC_CONN_ANCHOR_POINT_REPORT`, `MPSL_TRIGGER_IPC_TASK_ON_RTC_START`
+    in the stock `ipc_radio` image) and the LFXO↔HFXO tie (clocks.md §6). B stays the fallback;
+    a spike first (TS-8).
+  - **Decided by Denis, node changes:**
+    - `SYNC_BEACON` grows from 12 to 20 bytes: i64 `central_time_us`, u32 `beacon_seq`, u16
+      `event_counter`, u8 `epoch` (incremented at each receiver step: drop the sync and acquire
+      again), u8 `flags` (bit 0 time source GPS, bit 1 receiver holding, bit 7 queue-time stamp
+      for B), u32 `boot_id` (random, drawn by the receiver at each boot). The 12-byte form is
+      ignored; the `protocol` version goes up (timesync.md §6).
+    - `REC_START` and `REC_START_ALL` get u8 `start_flags` after `name` (before `start_at_us`):
+      bit 0 `allow_unsynced`. Node not locked and bit 0 clear: `NOT_SYNCED`, nothing started;
+      the host warns and asks the user, then resends with the bit. A future `start_at_us` needs a
+      lock whatever the bit. Today's form is read as bit 0 clear.
+    - **A session keeps the time base it started on, to its end; it never locks while
+      recording.** Started unsynced: every block `TIME_SYNCED` clear, beacons measured (pairs
+      fitted) but never applied, so the node is locked as soon as it stops. Started synced:
+      slew only, `TIME_SYNCED` set in every block, also in holdover.
+    - New block flag **`SYNC_DEGRADED`** (log_format.md 3.2, bit 3): a synced session past the
+      holdover limit (starting value 5 min without a beacon) is still on receiver time, but its
+      accuracy is no longer guaranteed. Once set, it stays set to the end of the session.
+    - A beacon with another `boot_id` than the clock the node locked to (the receiver rebooted):
+      ignored while recording (measured only; the session stays in holdover on the old clock),
+      drop the sync and acquire again otherwise.
+    - The receiver reads every node's `GET_TIME` every 2 s for `sync_state`, and sends
+      `REC_START_ALL` to every node only when all are locked (SISMO_receiver
+      `relay_protocol.md` RP-14). No node change, but `GET_TIME` `sync_state` must be right.
+  - **PC tool (`tools/sismo_dl.py`):** `R_NODE_STATE` grows to 6 bytes (u8 `sync_state` added,
+    relay protocol version 2 from R6); the receiver mode reads it with
+    `struct.unpack("<BBBBB", ...)`, which then fails. Read the first 5 bytes, and the 6th when
+    present.
 - **One clock for every node time (decided and corrected 2026-12-25).** `GET_TIME` used to
   read the node's uptime clock (`k_uptime_ticks`, LFXO), while every sample timestamp (flash
   blocks, preview) comes from TIMER2 on the HFXO, started from the uptime at boot. The two drift
