@@ -85,6 +85,14 @@ void recorder_attach(void);
  */
 void recorder_detach(void);
 
+/**
+ * Scheduled start (REC_START_ALL start_at_us, step R7), set before
+ * recorder_attach(): samples timed before start_at_us (log time base) are
+ * dropped, so the session's first sample is the first at or after it.
+ * 0: keep every sample. Cleared by recorder_detach().
+ */
+void recorder_set_start_at(int64_t start_at_us);
+
 /** Node identity written in sessions started by recorder_start(). */
 void recorder_set_identity(uint8_t node_id, uint8_t wheel);
 

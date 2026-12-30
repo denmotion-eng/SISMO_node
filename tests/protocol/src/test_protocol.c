@@ -85,6 +85,22 @@ static void fake_clock_session(void *ctx, bool recording, bool synced)
     }
 }
 
+static int64_t g_now_us;      /* node synced clock the hook gives */
+static int64_t g_start_at;    /* last set_start_at                 */
+
+static int64_t fake_now_us(void *ctx, bool *synced)
+{
+    ARG_UNUSED(ctx);
+    *synced = (g_sync_state == PROTO_SYNC_LOCKED);
+    return g_now_us;
+}
+
+static void fake_set_start_at(void *ctx, int64_t start_at_us)
+{
+    ARG_UNUSED(ctx);
+    g_start_at = start_at_us;
+}
+
 static proto_beacon_t g_beacon;   /* last beacon the hook got */
 
 static void fake_beacon(void *ctx, const proto_beacon_t *b)
@@ -172,6 +188,8 @@ static void before(void *fixture)
     ops.sync_beacon    = fake_beacon;
     ops.get_time       = fake_get_time;
     ops.clock_session  = fake_clock_session;
+    ops.now_us         = fake_now_us;
+    ops.set_start_at   = fake_set_start_at;
     proto_config_default(&cfg);
     zassert_equal(proto_init(&g_ctx, &g_store, &ops, &cfg, &ver), 0, "init");
 
@@ -187,6 +205,8 @@ static void before(void *fixture)
     g_session_ends = 0U;
     g_session_synced = false;
     g_clock_recording = false;
+    g_now_us = 0;
+    g_start_at = -1;
 }
 
 ZTEST_SUITE(protocol, NULL, NULL, before, NULL, NULL);
@@ -514,7 +534,7 @@ ZTEST(protocol, test_duration_and_sensor_failure)
                       PROTO_ST_NOT_SYNCED, "future start needs sync");
         g_sync_state = PROTO_SYNC_LOCKED;
         zassert_equal(cmd(PROTO_CMD_REC_START_ALL, p, sizeof(p)),
-                      PROTO_ST_UNSUPPORTED, "locked: future start is R7");
+                      PROTO_ST_BAD_PARAM, "future start needs an id");
         le_put_i64(&p[20], 0);
         zassert_equal(cmd(PROTO_CMD_REC_START_ALL, p, sizeof(p)),
                       PROTO_ST_OK, "start all now");
@@ -601,6 +621,118 @@ ZTEST(protocol, test_start_needs_lock_or_flag)
     g_sampling_rc = -5;
     zassert_equal(cmd(PROTO_CMD_REC_START, p, 21U), PROTO_ST_SENSOR_ERROR, "");
     zassert_false(g_clock_recording, "");
+}
+
+/* Step R7: REC_START_ALL with a future start_at_us. */
+static uint8_t start_at(uint32_t id, uint32_t duration_s, int64_t at_us,
+                        uint8_t flags)
+{
+    uint8_t p[29] = { 0 };
+
+    le_put_u32(&p[0], id);
+    le_put_u32(&p[4], duration_s);
+    (void)memcpy(&p[8], "sched", 5U);
+    p[20] = flags;
+    le_put_i64(&p[21], at_us);
+    return cmd(PROTO_CMD_REC_START_ALL, p, sizeof(p));
+}
+
+static uint8_t rec_state(void)
+{
+    zassert_equal(cmd0(PROTO_CMD_REC_STATUS), PROTO_ST_OK, "status");
+    return g_r.payload[0];
+}
+
+/* Refused: not locked (allow_unsynced does not help), id 0, less than
+ * 10 ms or more than 60 s ahead. Nothing starts. */
+ZTEST(protocol, test_scheduled_start_refusals)
+{
+    const int64_t now = 1700000000000000LL;
+
+    g_now_us = now;
+    g_sync_state = PROTO_SYNC_ACQUIRING;
+    zassert_equal(start_at(7U, 0U, now + 2000000LL,
+                           PROTO_START_ALLOW_UNSYNCED),
+                  PROTO_ST_NOT_SYNCED, "not locked");
+    g_sync_state = PROTO_SYNC_LOCKED;
+    zassert_equal(start_at(0U, 0U, now + 2000000LL, 0U), PROTO_ST_BAD_PARAM,
+                  "id 0");
+    zassert_equal(start_at(7U, 0U, now + 9999LL, 0U), PROTO_ST_BAD_PARAM,
+                  "under 10 ms ahead");
+    zassert_equal(start_at(7U, 0U, now - 1000LL, 0U), PROTO_ST_BAD_PARAM,
+                  "in the past");
+    zassert_equal(start_at(7U, 0U, now + 60000001LL, 0U), PROTO_ST_BAD_PARAM,
+                  "over 60 s ahead");
+    zassert_false(g_store.recording, "nothing started");
+    zassert_equal(g_sessions, 0U, "clock untouched");
+    zassert_equal(g_sampling_starts, 0U, "");
+    zassert_equal(start_at(7U, 0U, now + 10000LL, 0U), PROTO_ST_OK,
+                  "10 ms ahead");
+    zassert_equal(cmd0(PROTO_CMD_REC_STOP), PROTO_ST_OK, "");
+    zassert_equal(start_at(8U, 0U, now + 60000000LL, 0U), PROTO_ST_OK,
+                  "60 s ahead");
+}
+
+/* Accepted: the session exists at once, with start_us = start_at, and the
+ * recorder is told start_at before the samples flow. State 2 until then.
+ * The duration counts from start_at. */
+ZTEST(protocol, test_scheduled_start)
+{
+    const int64_t        now = 1700000000000000LL;
+    const int64_t        at  = now + 2000000LL;
+    const log_session_t *s;
+
+    g_now_us = now;
+    zassert_equal(start_at(7U, 3U, at, 0U), PROTO_ST_OK, "");
+    zassert_equal(le_get_u32(&g_r.payload[0]), 7U, "id");
+    zassert_equal(g_start_at, at, "recorder told");
+    zassert_equal(g_sampling_starts, 1U, "");
+    zassert_true(g_session_synced, "on the synced clock");
+    s = log_store_session_find(&g_store, 7U);
+    zassert_not_null(s, "session created");
+    zassert_equal(s->start_us, at, "start_us is start_at");
+    zassert_equal(rec_state(), 2U, "waiting");
+    zassert_equal(le_get_u32(&g_r.payload[1]), 7U, "id while waiting");
+
+    g_now_us = at;
+    zassert_equal(rec_state(), 1U, "recording at start_at");
+
+    g_now_ms += 2000U + 2999U;
+    proto_tick(&g_ctx);
+    zassert_true(g_store.recording, "3 s from start_at, not from the request");
+    g_now_ms += 1U;
+    proto_tick(&g_ctx);
+    zassert_false(g_store.recording, "duration reached");
+    zassert_equal(g_start_at, 0, "cleared at the end");
+    s = log_store_session_find(&g_store, 7U);
+    zassert_not_null(s, "kept");
+    zassert_true((s->end_flags & LOG_END_DURATION) != 0U, "");
+}
+
+/* REC_STOP before start_at cancels: the empty session is erased. */
+ZTEST(protocol, test_scheduled_start_cancel)
+{
+    const int64_t now = 1700000000000000LL;
+    uint8_t       count;
+
+    g_now_us = now;
+    count = log_store_session_count(&g_store);
+    zassert_equal(start_at(9U, 0U, now + 5000000LL, 0U), PROTO_ST_OK, "");
+    zassert_equal(log_store_session_count(&g_store), count + 1U, "");
+    g_now_us = now + 1000000LL;
+    zassert_equal(cmd0(PROTO_CMD_REC_STOP), PROTO_ST_OK, "cancel");
+    zassert_equal(le_get_u32(&g_r.payload[0]), 9U, "id");
+    zassert_equal(le_get_u32(&g_r.payload[4]), 0U, "no blocks");
+    zassert_false(g_store.recording, "");
+    zassert_false(g_clock_recording, "session end told");
+    zassert_equal(g_start_at, 0, "");
+    zassert_is_null(log_store_session_find(&g_store, 9U), "erased");
+    zassert_equal(log_store_session_count(&g_store), count, "");
+    zassert_equal(rec_state(), 0U, "idle");
+    /* The index keeps erased IDs: a cancelled ID is not used again. */
+    zassert_equal(start_at(9U, 0U, now + 5000000LL, 0U), PROTO_ST_EXISTS,
+                  "a cancelled id stays used");
+    zassert_equal(start_at(10U, 0U, now + 5000000LL, 0U), PROTO_ST_OK, "");
 }
 
 /* A timed session stopped outside the protocol (the firmware's recorder

@@ -15,12 +15,18 @@
 #define PROTO_NODE_ID_MAX        (254U)
 #define PROTO_DURATION_MAX_S     (7U * 24U * 3600U)
 #define PROTO_MS_PER_S           (1000U)
+#define PROTO_US_PER_MS          (1000LL)
+/* A scheduled start (REC_START_ALL start_at_us, step R7): at least 10 ms and
+ * at most 60 s ahead of the node's synced clock when the request arrives. */
+#define PROTO_START_LEAD_MIN_US  (10000LL)
+#define PROTO_START_LEAD_MAX_US  (60000000LL)
 
 #define PROTO_LIST_ENTRY_LEN     (44U)
 #define PROTO_BULK_DATA_HDR_LEN  (6U)    /* block u32, offset u16 */
 
 #define PROTO_STATE_IDLE         (0U)
 #define PROTO_STATE_RECORDING    (1U)
+#define PROTO_STATE_WAITING      (2U)
 #define PROTO_STATE_DOWNLOADING  (3U)
 
 /* ---- Private helpers --------------------------------------------------- */
@@ -120,6 +126,24 @@ static bool prv_locked(const proto_ctx_t *ctx)
            (t.sync_state == PROTO_SYNC_LOCKED);
 }
 
+static void prv_set_start_at(proto_ctx_t *ctx, int64_t start_at_us)
+{
+    ctx->start_at_us = start_at_us;
+    if (ctx->ops.set_start_at != NULL)
+    {
+        ctx->ops.set_start_at(ctx->ops.ctx, start_at_us);
+    }
+}
+
+/* A scheduled start not reached yet (REC_STATUS state 2). */
+static bool prv_waiting(const proto_ctx_t *ctx)
+{
+    bool synced;
+
+    return ctx->store->recording && (ctx->start_at_us != 0) &&
+           (prv_now_us(ctx, &synced) < ctx->start_at_us);
+}
+
 static log_status_t prv_stop_recording(proto_ctx_t *ctx, uint8_t end_flags)
 {
     log_status_t rc;
@@ -129,6 +153,7 @@ static log_status_t prv_stop_recording(proto_ctx_t *ctx, uint8_t end_flags)
         ctx->ops.sampling_stop(ctx->ops.ctx);
     }
     ctx->stop_at_valid = false;
+    prv_set_start_at(ctx, 0);
     rc = log_store_stop(ctx->store, end_flags);
     prv_clock_session(ctx, false, false);
     return rc;
@@ -210,7 +235,9 @@ static uint8_t prv_rec_start(proto_ctx_t *ctx, const proto_frame_t *req,
     log_start_t          start;
     uint32_t             duration_s;
     uint32_t             id = 0U;
-    int64_t              start_at;
+    int64_t              start_at = 0;
+    int64_t              now_us;
+    int64_t              lead_us = 0;
     bool                 synced;
     bool                 locked;
     log_status_t         rc;
@@ -257,15 +284,34 @@ static uint8_t prv_rec_start(proto_ctx_t *ctx, const proto_frame_t *req,
     if (all)
     {
         start_at = le_get_i64(&p[at_ofs]);
-        if (start_at != 0)
+    }
+    if (start_at != 0)
+    {
+        /* Scheduled start (step R7): on the synced clock only, with the
+         * same session ID on every node, 10 ms to 60 s ahead. */
+        if (!locked)
         {
-            /* Start at a future synced time: step R7. */
-            return locked ? PROTO_ST_UNSUPPORTED : PROTO_ST_NOT_SYNCED;
+            return PROTO_ST_NOT_SYNCED;
+        }
+        if (le_get_u32(&p[0]) == 0U)
+        {
+            return PROTO_ST_BAD_PARAM;
+        }
+        now_us  = prv_now_us(ctx, &synced);
+        lead_us = start_at - now_us;
+        if ((lead_us < PROTO_START_LEAD_MIN_US) ||
+            (lead_us > PROTO_START_LEAD_MAX_US))
+        {
+            return PROTO_ST_BAD_PARAM;
         }
     }
-    if (!locked && ((flags & PROTO_START_ALLOW_UNSYNCED) == 0U))
+    else if (!locked && ((flags & PROTO_START_ALLOW_UNSYNCED) == 0U))
     {
         return PROTO_ST_NOT_SYNCED;
+    }
+    else
+    {
+        /* start now */
     }
 
     /* The session keeps this base to its end (handoff.md section 11): set
@@ -273,6 +319,10 @@ static uint8_t prv_rec_start(proto_ctx_t *ctx, const proto_frame_t *req,
     prv_clock_session(ctx, true, locked);
     (void)memset(&start, 0, sizeof(start));
     start.start_us    = prv_now_us(ctx, &synced);
+    if (start_at != 0)
+    {
+        start.start_us = start_at;
+    }
     ctx->start_flags  = flags;
     start.session_id  = le_get_u32(&p[0]);
     start.rate_hz     = ctx->cfg.rate_hz;
@@ -290,23 +340,29 @@ static uint8_t prv_rec_start(proto_ctx_t *ctx, const proto_frame_t *req,
         return prv_map(rc);
     }
 
+    /* Before the samples flow, so none before start_at is stored. */
+    prv_set_start_at(ctx, start_at);
     if ((ctx->ops.sampling_start != NULL) &&
         (ctx->ops.sampling_start(ctx->ops.ctx, start.rate_hz,
                                  start.range) != 0))
     {
         /* No data: drop the empty session again. */
         (void)log_store_stop(ctx->store, 0U);
+        prv_set_start_at(ctx, 0);
         prv_clock_session(ctx, false, false);
         (void)log_store_erase_session(ctx->store, id);
         return PROTO_ST_SENSOR_ERROR;
     }
 
     /* Always set: a session stopped outside the protocol (log full in the
-     * recorder) leaves its old stop time behind. */
+     * recorder) leaves its old stop time behind. The duration counts from
+     * the scheduled start. */
     ctx->stop_at_valid = (duration_s > 0U);
     if (ctx->stop_at_valid)
     {
-        ctx->stop_at_ms = prv_now_ms(ctx) + (duration_s * PROTO_MS_PER_S);
+        ctx->stop_at_ms = prv_now_ms(ctx) +
+                          (uint32_t)(lead_us / PROTO_US_PER_MS) +
+                          (duration_s * PROTO_MS_PER_S);
     }
 
     s = log_store_session_find(ctx->store, id);
@@ -321,16 +377,28 @@ static uint8_t prv_rec_stop(proto_ctx_t *ctx, uint8_t *out, uint16_t *out_len)
     uint32_t     id;
     log_status_t rc;
 
+    bool         waiting;
+
     if (!ctx->store->recording)
     {
         return PROTO_ST_NOT_RECORDING;
     }
 
-    id = ctx->store->hdr.session_id;
+    id      = ctx->store->hdr.session_id;
+    waiting = prv_waiting(ctx) && (ctx->store->samples_written == 0U);
     rc = prv_stop_recording(ctx, 0U);
     if (rc != LOG_OK)
     {
         return prv_map(rc);
+    }
+    if (waiting)
+    {
+        /* Cancelled before its start: nothing to keep (step R7). */
+        rc = log_store_erase_session(ctx->store, id);
+        if (rc != LOG_OK)
+        {
+            return prv_map(rc);
+        }
     }
 
     le_put_u32(&out[0], id);
@@ -347,7 +415,11 @@ static uint8_t prv_rec_status(const proto_ctx_t *ctx, uint8_t *out,
     bool               synced;
     uint8_t            state = PROTO_STATE_IDLE;
 
-    if (st->recording)
+    if (prv_waiting(ctx))
+    {
+        state = PROTO_STATE_WAITING;
+    }
+    else if (st->recording)
     {
         state = PROTO_STATE_RECORDING;
     }

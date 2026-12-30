@@ -97,6 +97,28 @@ ZTEST(samp_check, test_no_step_before_the_period_is_measured)
     zassert_equal(r.lost, 3U, "losses still counted");
 }
 
+/* Step R7: first sample at or after a scheduled start, with the times the
+ * recorder stores (t0 + i * period_ns / 1000, truncated). */
+ZTEST(samp_check, test_first_at)
+{
+    const int64_t  t0 = 1000000LL;
+    const uint32_t p  = 312500U;   /* 3200 Hz */
+
+    zassert_equal(samp_check_first_at(t0, p, 32U, t0 - 5000LL), 0U,
+                  "start before the chunk");
+    zassert_equal(samp_check_first_at(t0, p, 32U, t0), 0U, "at sample 0");
+    zassert_equal(samp_check_first_at(t0, p, 32U, t0 + 1LL), 1U,
+                  "just after sample 0");
+    zassert_equal(samp_check_first_at(t0, p, 32U, t0 + 312LL), 1U,
+                  "sample 1 at t0 + 312 (truncated)");
+    zassert_equal(samp_check_first_at(t0, p, 32U, t0 + 313LL), 2U, "");
+    zassert_equal(samp_check_first_at(t0, p, 32U, t0 + 9687LL), 31U,
+                  "last sample, t0 + 9687");
+    zassert_equal(samp_check_first_at(t0, p, 32U, t0 + 9688LL), 32U,
+                  "after the chunk: all dropped");
+    zassert_equal(samp_check_first_at(t0, p, 0U, t0), 0U, "empty chunk");
+}
+
 ZTEST(samp_check, test_bad_arguments)
 {
     samp_check_t r;

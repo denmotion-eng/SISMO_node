@@ -35,3 +35,17 @@ void samp_check_drain(int64_t diff_ns, int64_t period_ns, bool overrun,
         /* jitter: nothing to record */
     }
 }
+
+uint32_t samp_check_first_at(int64_t t_first_us, uint32_t period_ns,
+                             uint32_t n, int64_t t_us)
+{
+    uint32_t i = 0U;
+
+    while ((i < n) &&
+           ((t_first_us + (((int64_t)i * (int64_t)period_ns) / 1000LL)) <
+            t_us))
+    {
+        i++;
+    }
+    return i;
+}

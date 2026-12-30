@@ -5,7 +5,9 @@ Status: **approved v1** (plan step 2, approved by Denis 2026-12-19). Implementat
 handoff §11): `SYNC_BEACON` in 20 bytes (section 5.5), `start_flags` in `REC_START` and
 `REC_START_ALL` (section 5.2). Frames and every other command are unchanged. Step 9c
 (2026-12-30) builds the node clock on the same version: starts need the lock or
-`allow_unsynced`, and `GET_TIME` reports the clock (section 5.5).
+`allow_unsynced`, and `GET_TIME` reports the clock (section 5.5). Receiver step R7
+(2026-12-30) adds the scheduled start of `REC_START_ALL`, same version: a node before it
+answers `UNSUPPORTED` to a future `start_at_us` (section 5.2).
 Decisions marked **P-n** were accepted as proposed and are listed at the end. Block and session
 formats are in [log_format.md](log_format.md).
 
@@ -276,10 +278,24 @@ Possible errors: `RECORDING`, `EXISTS`, `FLASH_FULL`, `SENSOR_ERROR`, `BUSY`,
 protocol 1 form).
 - `start_at_us` = 0 means start now.
 - Otherwise the node starts when its synced clock reaches that time, so the 4
-  nodes start on the same sample period. That needs a locked clock, else
-  `NOT_SYNCED`, whatever `start_flags` says. Until the scheduled start is
-  built (receiver step R7) a locked node answers `UNSUPPORTED` to a future
-  start time.
+  nodes start on the same sample period (receiver step R7):
+  - It needs a locked clock, else `NOT_SYNCED`, whatever `start_flags` says.
+  - `session_id` must not be 0 (every node gets the same ID), and
+    `start_at_us` must be 10 ms to 60 s ahead of the node's clock when the
+    request arrives; else `BAD_PARAM`. Nothing starts.
+  - The session is created at once and the response gives its ID and first
+    block. `REC_STATUS` says 2 (waiting) until `start_at_us`, then 1. The
+    session's `start_us` is `start_at_us`; its first sample is the first one
+    timed at or after `start_at_us` (samples before it are dropped), so it
+    lies less than one sample period after it.
+  - The session keeps the receiver time base from the request (slew only).
+    If the lock drops while waiting, the node still starts at `start_at_us`
+    on its clock in holdover.
+  - `duration_s` counts from `start_at_us`.
+  - `REC_STOP` while waiting cancels: the empty session is erased and the
+    response gives 0 blocks and 0 samples. The ID stays used (IDs are never
+    reused), so a new start takes a new ID.
+  - A node before R7 answers `UNSUPPORTED` to a future start time when locked.
 - The ZUBoard sends it to each node over its own connection, with the same
   ID and start time (**P-1**).
 

@@ -219,6 +219,12 @@ static int32_t prv_sampling_start(void *ctx, uint16_t rate_hz, uint8_t range)
     return rc;
 }
 
+static void prv_set_start_at(void *ctx, int64_t start_at_us)
+{
+    (void)ctx;
+    recorder_set_start_at(start_at_us);
+}
+
 static void prv_sampling_stop(void *ctx)
 {
     (void)ctx;
@@ -657,6 +663,7 @@ int32_t proto_service_start(void)
     ops.now_us           = prv_now_us;
     ops.sampling_start   = prv_sampling_start;
     ops.sampling_stop    = prv_sampling_stop;
+    ops.set_start_at     = prv_set_start_at;
     ops.read_environment = prv_read_environment;
     ops.self_test        = prv_self_test;
     ops.config_save      = prv_config_save;

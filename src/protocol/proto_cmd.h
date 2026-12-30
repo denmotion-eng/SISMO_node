@@ -116,6 +116,9 @@ typedef struct
     int32_t  (*get_time)(void *ctx, proto_time_t *t);
     /** A session starts (synced: on receiver time) or stops (step 9c). */
     void     (*clock_session)(void *ctx, bool recording, bool synced);
+    /** Before sampling_start: drop samples timed before start_at_us (log
+     *  time base); 0 keeps every sample (step R7). */
+    void     (*set_start_at)(void *ctx, int64_t start_at_us);
     void     (*reboot)(void *ctx);     /**< Must defer ~100 ms        */
     void     (*enter_dfu)(void *ctx);
     void     *ctx;
@@ -160,6 +163,7 @@ typedef struct
 
     bool             stop_at_valid;
     uint32_t         stop_at_ms;
+    int64_t          start_at_us;   /**< Scheduled start, 0 none (R7)    */
 
     uint8_t          start_flags;   /**< Of the last REC_START(_ALL)    */
 

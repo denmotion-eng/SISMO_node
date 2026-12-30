@@ -21,6 +21,7 @@
 
 #include "log_flash_zephyr.h"
 #include "recorder.h"
+#include "samp_check.h"
 #include "sampling.h"
 #include "timebase.h"
 
@@ -49,6 +50,7 @@ static bool              s_pending_step;  /* sink side only              */
 static int64_t           s_stop_after_us; /* duration; 0: until stopped  */
 static int64_t           s_t_start_us;    /* first chunk time            */
 static bool              s_have_start;
+static int64_t           s_start_at_us;   /* scheduled start, 0 none (R7) */
 static uint8_t           s_node_id;       /* persisted identity (step 7) */
 static uint8_t           s_wheel = LOG_WHEEL_UNSET;
 static bool              s_prepare_done;
@@ -166,10 +168,26 @@ static void prv_store_chunk(const sampling_chunk_t *c)
     uint32_t         us;
     log_status_t     rc = LOG_OK;
     k_spinlock_key_t key;
+    bool             at_start = false;
 
     if (!s_store.recording)
     {
         return;
+    }
+
+    /* Scheduled start (step R7): drop the samples timed before it, so the
+     * session's first sample is the first at or after start_at. */
+    done = 0U;
+    if (s_start_at_us != 0)
+    {
+        done = samp_check_first_at(c->t_first_us, c->period_ns,
+                                   (uint32_t)c->n, s_start_at_us);
+        if (done >= (uint32_t)c->n)
+        {
+            return;
+        }
+        s_start_at_us = 0;
+        at_start      = true;
     }
 
     for (i = 0U; i < (uint32_t)c->n; i++)
@@ -181,13 +199,15 @@ static void prv_store_chunk(const sampling_chunk_t *c)
 
     if (!s_have_start)
     {
-        s_t_start_us = c->t_first_us;
+        s_t_start_us = c->t_first_us +
+                       (((int64_t)done * (int64_t)c->period_ns) / 1000LL);
         s_have_start = true;
     }
 
     /* Lost samples, or a time step back (GAP with 0 lost): close the block
-     * so the next one starts at this chunk's time. */
-    if ((c->lost_before > 0U) || c->time_step)
+     * so the next one starts at this chunk's time. Not at a scheduled
+     * start: nothing is stored yet, and the kept samples are contiguous. */
+    if ((!at_start) && ((c->lost_before > 0U) || c->time_step))
     {
         rc = log_store_gap(&s_store, c->lost_before);
     }
@@ -199,7 +219,6 @@ static void prv_store_chunk(const sampling_chunk_t *c)
     }
     /* Split at block boundaries so each block's t0 is offset with the
      * measured period (the store would use the nominal rate). */
-    done = 0U;
     while ((rc == LOG_OK) && (done < (uint32_t)c->n))
     {
         room = LOG_SAMPLES_PER_BLOCK - (uint32_t)s_store.hdr.sample_count;
@@ -547,7 +566,15 @@ void recorder_detach(void)
     {
         prv_store_chunk(&c);
     }
+    s_start_at_us = 0;
     s_prepare_done = false;  /* erase ahead again once idle */
+    (void)k_mutex_unlock(&s_lock);
+}
+
+void recorder_set_start_at(int64_t start_at_us)
+{
+    (void)k_mutex_lock(&s_lock, K_FOREVER);
+    s_start_at_us = start_at_us;
     (void)k_mutex_unlock(&s_lock);
 }
 

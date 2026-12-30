@@ -18,6 +18,8 @@ Usage (uv installs the dependencies on first run):
     uv run tools/sismo_dl.py --receiver [--node 1] list    (any command, via
                                                             SISMO receiver)
     uv run tools/sismo_dl.py receiver [--reboot | --uf2]
+    uv run tools/sismo_dl.py --receiver start --all --id 31 --in 2
+                                    (every ready node, 2 s ahead, step R7)
     uv run tools/sismo_dl.py --help
 
 Protocol: docs/protocol.md (frames, COBS over USB, one frame per GATT
@@ -38,6 +40,7 @@ import sys
 import time
 import zlib
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -68,7 +71,8 @@ STATUS = {
     0x0D: "BUSY", 0x0E: "NOT_SYNCED", 0x0F: "INTERNAL",
     # Answered by the SISMO receiver for a node (relay_protocol.md 3).
     0x20: "NO_NODE", 0x21: "NODE_LOST", 0x22: "RELAY_FULL",
-    0x23: "RELAY_REFUSED", 0x24: "DOWNLOAD_ACTIVE",
+    0x23: "RELAY_REFUSED", 0x24: "DOWNLOAD_ACTIVE", 0x25: "GPS_NOT_READY",
+    0x26: "NOT_ALL_SYNCED",
 }
 ERASE_ALL_CODE = 0x45524153
 RANGE_G = {0: 0.5, 1: 1.0, 2: 2.0, 3: 4.0}
@@ -459,6 +463,7 @@ class Receiver(Link):
         self.ser.reset_input_buffer()
         self.buf = bytearray()
         self.other = 0  # frames for another address, skipped
+        self.last_addr = ADDR_RECEIVER  # addr of the last frame yielded
         self.addr = ADDR_RECEIVER
         if node is None:
             ready = [n["node_id"] for n in receiver_status(self)["nodes"]
@@ -506,9 +511,12 @@ class Receiver(Link):
                           file=sys.stderr)
                     if self.addr == ADDR_RECEIVER:
                         continue
-                if addr != self.addr:
+                # To 0xFF, each node answers with its own addr.
+                if addr != self.addr and not (
+                        self.addr == ADDR_ALL and addr != ADDR_RECEIVER):
                     self.other += 1
                     continue
+                self.last_addr = addr
                 deadline = time.monotonic() + timeout
                 yield frame
             if time.monotonic() > deadline:
@@ -516,6 +524,27 @@ class Receiver(Link):
             data = self.ser.read(max(1, self.ser.in_waiting))
             if data:
                 self.buf += data
+
+    def request_all(self, name: str, payload: bytes,
+                    nodes: set[int]) -> dict[int, Frame]:
+        """Send once to every ready node (addr 0xFF, relay_protocol.md
+        4.3) and collect one answer per node, keyed by node ID (0xFF: the
+        receiver answered for all). Not retried: a start must not be sent
+        twice."""
+        cmd_id = CMD[name]
+        node, self.addr = self.addr, ADDR_ALL
+        self.seq = (self.seq + 1) & 0xFF
+        got: dict[int, Frame] = {}
+        try:
+            self._write(build_request(cmd_id, self.seq, payload))
+            for rsp in self.frames(self.timeout):
+                if rsp.id == cmd_id and rsp.seq == self.seq:
+                    got[self.last_addr] = rsp
+                    if self.last_addr == ADDR_ALL or nodes <= set(got):
+                        break
+        finally:
+            self.addr = node
+        return got
 
     def receiver_request(self, name: str, payload: bytes = b"",
                          ok_only: bool = True) -> Frame:
@@ -814,7 +843,70 @@ def ask_yes_no(message: str) -> bool:
     return input(f"{message} [y/N] ").strip().lower() in ("y", "yes")
 
 
+def receiver_utc(rx: Receiver) -> tuple[int, int]:
+    """R_GET_TIME: (receiver UTC now in us, clock_state)."""
+    p = rx.receiver_request("R_GET_TIME").payload
+    now_us, clock = struct.unpack_from("<qB", p)
+    return now_us, clock
+
+
+def start_all(rx: Link, args) -> None:
+    """REC_START_ALL to every ready node through the receiver (protocol.md
+    5.2, relay_protocol.md 4.3): the same ID, and with --in a common start
+    time that many seconds ahead of the receiver clock (step R7)."""
+    if not isinstance(rx, Receiver):
+        raise SystemExit("start --all needs --receiver.")
+    if args.id == 0:
+        raise SystemExit("start --all needs --id: every node gets the same "
+                         "session ID.")
+    st = receiver_status(rx)
+    ready = {n["node_id"] for n in st["nodes"] if n["link_state"] == 2}
+    if not ready:
+        raise SystemExit("No node ready on the receiver.")
+    at = 0
+    if args.in_s > 0:
+        now_us, clock = receiver_utc(rx)
+        if clock == 0:
+            raise SystemExit("The receiver clock is not set: no common "
+                             "start time.")
+        at = now_us + round(args.in_s * 1e6)
+    flags = START_ALLOW_UNSYNCED if args.allow_unsynced else 0
+    payload = (rec_start_payload(args.id, args.duration, args.name.encode(),
+                                 flags) + struct.pack("<q", at))
+    got = rx.request_all("REC_START_ALL", payload, ready)
+    if ADDR_ALL in got:
+        s = got[ADDR_ALL].status
+        raise SystemExit(f"REC_START_ALL: {STATUS.get(s, s)}")
+    when = ("now" if at == 0 else
+            f"at {datetime.fromtimestamp(at / 1e6, timezone.utc).isoformat()}"
+            f" (in {args.in_s:g} s, receiver clock)")
+    print(f"Start all, session {args.id}, {when}"
+          + (f", for {args.duration} s" if args.duration else ""))
+    failed = False
+    for nid in sorted(ready | set(got)):
+        rsp = got.get(nid)
+        if rsp is None:
+            print(f"  node {nid}: no answer")
+            failed = True
+        elif rsp.status == 0:
+            sid, first = struct.unpack("<II", rsp.payload)
+            print(f"  node {nid}: session {sid} from block {first}")
+        else:
+            print(f"  node {nid}: {STATUS.get(rsp.status, rsp.status)}")
+            failed = True
+    if any(r.status == 0x26 for r in got.values()):
+        print("Not every node is locked to the receiver clock: none started "
+              "(--allow-unsynced to start anyway).")
+    if failed:
+        raise SystemExit(1)
+
+
 def cmd_start(node: Node, args) -> None:
+    if args.all:
+        start_all(node, args)
+        return
+    if args.in_s > 0:
+        raise SystemExit("--in needs --all.")
     sid, first = start_recording(node, args.id, args.duration,
                                  args.name.encode(), args.allow_unsynced,
                                  ask_yes_no)
@@ -1462,6 +1554,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--allow-unsynced", action="store_true",
                    help="start even if the node is not locked to the "
                    "receiver clock, without asking")
+    p.add_argument("--all", action="store_true",
+                   help="receiver: every ready node at once (REC_START_ALL, "
+                   "needs --id)")
+    p.add_argument("--in", type=float, default=0.0, dest="in_s",
+                   metavar="SECONDS", help="with --all: start this many "
+                   "seconds ahead on the receiver clock (0.2 to 60; "
+                   "0 = now)")
     sub.add_parser("stop", help="stop the recording")
     p = sub.add_parser("config", help="show or set rate, range, identity")
     p.add_argument("--rate", type=int, choices=[1600, 3200])
@@ -1513,7 +1612,9 @@ def main(argv: list[str] | None = None) -> None:
     if args.receiver:
         node: Link = Receiver(
             args.port,
-            ADDR_RECEIVER if args.cmd == "receiver" else args.via_node,
+            ADDR_RECEIVER if (args.cmd == "receiver" or
+                              (args.cmd == "start" and args.all))
+            else args.via_node,
             timeout=args.timeout)
     elif args.ble:
         node = BleNode(args.ble_name, timeout=args.timeout,

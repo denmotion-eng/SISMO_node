@@ -44,6 +44,20 @@ typedef struct
 void samp_check_drain(int64_t diff_ns, int64_t period_ns, bool overrun,
                       bool measured, samp_check_t *out);
 
+/**
+ * Index of a chunk's first sample timed at or after t_us (a scheduled
+ * start, step R7). Sample i is timed t_first_us + (i * period_ns) / 1000,
+ * as the recorder stores it.
+ *
+ * @param t_first_us Time of sample 0, us.
+ * @param period_ns  Measured sample period, ns.
+ * @param n          Samples in the chunk.
+ * @param t_us       Start time, us.
+ * @return 0..n; n when every sample is before t_us.
+ */
+uint32_t samp_check_first_at(int64_t t_first_us, uint32_t period_ns,
+                             uint32_t n, int64_t t_us);
+
 #ifdef __cplusplus
 }
 #endif

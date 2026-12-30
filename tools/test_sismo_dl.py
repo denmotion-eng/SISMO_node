@@ -342,3 +342,62 @@ def test_start_protocol_1_node_gets_old_form():
     link = StartLink(lambda p: 0 if len(p) == 20 else s.ST_BAD_LENGTH)
     assert s.start_recording(link, 0, 0, b"", False, None) == (9, 42)
     assert [len(p) for p in link.sent] == [21, 20]
+
+
+class FakeSerial:
+    """The receiver's relay port: each written envelope is answered by
+    answer(addr, frame) -> list of (addr, response frame) envelopes."""
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.rx = bytearray()
+        self.sent = []
+
+    @property
+    def in_waiting(self):
+        return len(self.rx)
+
+    def write(self, data):
+        self.sent.append(bytes(data))
+        for a, f in self.answer(bytes(data)):
+            self.rx += s.envelope_wire(a, f)
+
+    def read(self, n):
+        out, self.rx = bytes(self.rx[:n]), self.rx[n:]
+        return out
+
+
+def fake_receiver(answer):
+    rx = s.Receiver.__new__(s.Receiver)
+    s.Link.__init__(rx, timeout=0.3, retries=1)
+    rx.ser = FakeSerial(answer)
+    rx.buf = bytearray()
+    rx.other = 0
+    rx.last_addr = s.ADDR_RECEIVER
+    rx.addr = s.ADDR_RECEIVER
+    return rx
+
+
+def test_request_all_collects_one_answer_per_node():
+    """REC_START_ALL to 0xFF: each node answers with its own addr (R7)."""
+    def answer(wire):
+        sent = s.cobs_decode(wire[1:-1])
+        assert sent[0] == s.ADDR_ALL
+        fr = sent[1:]
+        return [(nid, node_frame(fr[2], fr[3], struct.pack("<II", 7, b), st))
+                for nid, b, st in ((1, 10, 0), (2, 20, 0))]
+    rx = fake_receiver(answer)
+    got = rx.request_all("REC_START_ALL", bytes(29), {1, 2})
+    assert sorted(got) == [1, 2]
+    assert struct.unpack("<II", got[2].payload) == (7, 20)
+    assert len(rx.ser.sent) == 1, "sent once, never retried"
+    assert rx.addr == s.ADDR_RECEIVER, "address restored"
+
+
+def test_request_all_receiver_answer_for_all():
+    def answer(wire):
+        fr = s.cobs_decode(wire[1:-1])[1:]
+        return [(s.ADDR_ALL, node_frame(fr[2], fr[3], b"", 0x20))]
+    rx = fake_receiver(answer)
+    got = rx.request_all("REC_START_ALL", bytes(29), {1})
+    assert list(got) == [s.ADDR_ALL] and got[s.ADDR_ALL].status == 0x20
