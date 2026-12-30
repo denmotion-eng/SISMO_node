@@ -11,4 +11,5 @@ target_include_directories(app PRIVATE ${SISMO_ROOT}/src/timesync)
 target_sources(app PRIVATE
     src/test_timebase.c
     ${SISMO_ROOT}/src/timesync/timebase.c
+    ${SISMO_ROOT}/src/timesync/sync_clock.c
 )

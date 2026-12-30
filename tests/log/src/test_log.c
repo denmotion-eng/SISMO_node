@@ -317,6 +317,60 @@ ZTEST(log, test_time_step_gap_with_zero_lost)
     zassert_equal(g_store.gap_count, 1U, "gap count");
 }
 
+/* Step 9c: a synced session past the holdover limit. Blocks begun after
+ * log_store_set_degraded() get SYNC_DEGRADED to the end of the session;
+ * the block already begun keeps its flags; a new session starts clear. */
+static void append_synced(uint32_t first, uint32_t n)
+{
+    log_sample_t chunk[32];
+    uint32_t     done = 0U;
+    uint32_t     k;
+    uint32_t     m;
+
+    while (done < n)
+    {
+        m = MIN(n - done, 32U);
+        for (k = 0U; k < m; k++)
+        {
+            chunk[k] = sample_of(first + done + k);
+        }
+        zassert_equal(log_store_append(&g_store, chunk, m,
+                                       time_of(first + done), true),
+                      LOG_OK, "append");
+        done += m;
+    }
+}
+
+ZTEST(log, test_sync_degraded_sticky_from_next_block)
+{
+    log_block_hdr_t h;
+
+    log_store_set_degraded(&g_store);  /* not recording: no effect */
+    (void)start(1U);
+    zassert_false(g_store.degraded, "");
+    append_synced(0U, SPB + 10U);
+    log_store_set_degraded(&g_store);
+    append_synced(SPB + 10U, (2U * SPB) + 10U);
+    zassert_equal(log_store_stop(&g_store, 0U), LOG_OK, "stop");
+
+    zassert_equal(check_block(0U, &h), LOG_OK, "b0");
+    zassert_equal(h.flags, LOG_FLAG_TIME_SYNCED, "b0 flags 0x%x", h.flags);
+    zassert_equal(check_block(1U, &h), LOG_OK, "b1");
+    zassert_equal(h.flags & LOG_FLAG_SYNC_DEGRADED, 0U, "begun before");
+    zassert_equal(check_block(2U, &h), LOG_OK, "b2");
+    zassert_equal(h.flags & (LOG_FLAG_TIME_SYNCED | LOG_FLAG_SYNC_DEGRADED),
+                  LOG_FLAG_TIME_SYNCED | LOG_FLAG_SYNC_DEGRADED, "b2");
+    zassert_equal(check_block(3U, &h), LOG_OK, "b3");
+    zassert_true((h.flags & LOG_FLAG_SYNC_DEGRADED) != 0U, "sticky");
+    zassert_true((h.flags & LOG_FLAG_SESSION_END) != 0U, "last");
+
+    (void)start(2U);
+    append_synced(0U, 10U);
+    zassert_equal(log_store_stop(&g_store, 0U), LOG_OK, "stop");
+    zassert_equal(check_block(4U, &h), LOG_OK, "b4");
+    zassert_equal(h.flags & LOG_FLAG_SYNC_DEGRADED, 0U, "new session clear");
+}
+
 /* ---- Recovery ---------------------------------------------------------- */
 
 ZTEST(log, test_reset_mid_recording_recovers)

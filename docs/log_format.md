@@ -83,7 +83,11 @@ leaves those bytes at 0xFF.
 | 0 | `TIME_SYNCED` | `t0_us` is on the shared, synced time base. Clear: node-local time |
 | 1 | `SESSION_END` | Last block of the session (written by Stop or on duration end) |
 | 2 | `GAP` | The previous block was closed early: samples were lost just before this block (ADXL313 FIFO overrun or full RAM buffer), and `sample_index` tells how many; or, with no `sample_index` jump, the time stepped back (section 3.3) |
-| 3–15 | — | 0 |
+| 3 | `SYNC_DEGRADED` | With `TIME_SYNCED`: the block began over 5 min (starting value) after the node's last beacon. Still receiver time, but its accuracy is no longer guaranteed. Once set, set in every later block of the session (step 9c, decided by Denis 2026-12-28) |
+| 4–15 | — | 0 |
+
+Bit 3 was 0 in every block before step 9c, so older readers that ignore it
+read the blocks as before; the format version stays 1.
 
 ### 3.3 Time base
 

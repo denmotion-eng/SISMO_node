@@ -27,6 +27,8 @@
 
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
+#include <math.h>
+
 #include <zephyr/drivers/flash.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
@@ -140,36 +142,67 @@ static int64_t prv_now_us(void *ctx, bool *synced)
 /*
  * SYNC_BEACON (step 9b, method D): find this link's own anchor of the
  * beacon's event and map it onto the sample clock, giving the pair (node
- * local time, receiver time) of one instant. Step 9c fits the pairs; until
- * then they are counted and, with the debug log, logged.
+ * local time, receiver time) of one instant. Step 9c: the pair goes to the
+ * node clock (timebase_beacon(): acquire, lock, track, holdover). A
+ * queue-time beacon (flags bit 7, method B) is not a pair: ignored.
  */
 static uint32_t s_beacons;
 static uint32_t s_beacons_unmatched;
+static uint8_t  s_sync_state;
+
+static const char *const s_state_name[] = { "none", "acquiring", "locked" };
 
 static void prv_sync_beacon(void *ctx, const proto_beacon_t *b)
 {
-    uint64_t anchor_us = 0U;
-    int64_t  t_node    = 0;
-    bool     paired;
+    timebase_info_t info;
+    uint64_t        anchor_us = 0U;
+    int64_t         t_node    = 0;
+    bool            paired;
 
     (void)ctx;
-    paired = anchor_find(b->event_counter, &anchor_us) &&
+    paired = ((b->flags & PROTO_BEACON_QUEUE_TIME) == 0U) &&
+             anchor_find(b->event_counter, &anchor_us) &&
              anchor_to_local(anchor_us, &t_node);
     s_beacons++;
     if (!paired)
     {
         s_beacons_unmatched++;
+        return;
+    }
+    timebase_beacon(t_node, b->central_us, b->epoch, b->boot_id,
+                    sampling_local_us(), &info);
+    if ((info.state != s_sync_state) || (info.result == SC_RES_DROPPED))
+    {
+        LOG_INF("clock %s (%s), receiver 0x%08x epoch %u, %u pairs, "
+                "rms %d ns, rate %d ppb, error %d ns",
+                s_state_name[info.state],
+                (info.result == SC_RES_DROPPED) ? "receiver changed" : "beacon",
+                (unsigned int)b->boot_id, (unsigned int)b->epoch,
+                (unsigned int)info.n, (int)(info.rms_us * 1000.0),
+                (int)(info.rate * 1.0e9), (int)(info.err_us * 1000.0));
+        s_sync_state = info.state;
     }
     if (IS_ENABLED(CONFIG_SISMO_ANCHOR_SPIKE_LOG))
     {
         LOG_INF("BCN seq %u ev %u central %lld node %lld age %lld epoch %u "
-                "flags 0x%02x boot 0x%08x unmatched %u",
+                "flags 0x%02x boot 0x%08x unmatched %u res %d state %u n %u "
+                "err %d ns rms %d ns rate %d ppb spread %d ppb",
                 (unsigned int)b->seq, (unsigned int)b->event_counter,
                 (long long)b->central_us, (long long)t_node,
-                paired ? (long long)(sampling_local_us() - t_node) : -1LL,
+                (long long)(sampling_local_us() - t_node),
                 (unsigned int)b->epoch, (unsigned int)b->flags,
-                (unsigned int)b->boot_id, (unsigned int)s_beacons_unmatched);
+                (unsigned int)b->boot_id, (unsigned int)s_beacons_unmatched,
+                (int)info.result, (unsigned int)info.state,
+                (unsigned int)info.n, (int)(info.err_us * 1000.0),
+                (int)(info.rms_us * 1000.0), (int)(info.rate * 1.0e9),
+                (int)(fmin(info.spread, 1.0e-3) * 1.0e9));
     }
+}
+
+static void prv_clock_session(void *ctx, bool recording, bool synced)
+{
+    (void)ctx;
+    timebase_session(recording, synced);
 }
 
 static int32_t prv_sampling_start(void *ctx, uint16_t rate_hz, uint8_t range)
@@ -305,12 +338,16 @@ static int32_t prv_config_save(void *ctx, const proto_config_t *cfg)
 
 static int32_t prv_get_time(void *ctx, proto_time_t *t)
 {
-    bool synced = false;
+    bool              synced = false;
+    int64_t           local  = sampling_local_us();
+    timebase_status_t st;
 
-    t->now_us             = prv_now_us(ctx, &synced);
-    t->sync_state         = synced ? 1U : 0U;
-    t->last_correction_us = 0;
-    t->ms_since_sync      = UINT32_MAX;  /* never synced (step 9) */
+    (void)ctx;
+    timebase_status(local, &st);
+    t->now_us             = timebase_from_local(local, &synced);
+    t->sync_state         = st.state;
+    t->last_correction_us = st.last_correction_us;
+    t->ms_since_sync      = st.ms_since_sync;
     return 0;
 }
 
@@ -626,6 +663,7 @@ int32_t proto_service_start(void)
     ops.get_time         = prv_get_time;
     ops.reboot           = prv_reboot;
     ops.sync_beacon      = prv_sync_beacon;
+    ops.clock_session    = prv_clock_session;
     /* enter_dfu: step 10 (answers UNSUPPORTED). */
 
     k_work_init_delayable(&s_reboot_work, prv_reboot_handler);

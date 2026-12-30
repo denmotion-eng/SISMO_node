@@ -3,7 +3,9 @@
 Status: **approved v1** (plan step 2, approved by Denis 2026-12-19). Implementation starts in step 3.
 **`protocol_version` 2** (step 9b, 2026-12-29, changes decided by Denis 2026-12-28 and 2026-12-29,
 handoff §11): `SYNC_BEACON` in 20 bytes (section 5.5), `start_flags` in `REC_START` and
-`REC_START_ALL` (section 5.2). Frames and every other command are unchanged.
+`REC_START_ALL` (section 5.2). Frames and every other command are unchanged. Step 9c
+(2026-12-30) builds the node clock on the same version: starts need the lock or
+`allow_unsynced`, and `GET_TIME` reports the clock (section 5.5).
 Decisions marked **P-n** were accepted as proposed and are listed at the end. Block and session
 formats are in [log_format.md](log_format.md).
 
@@ -152,7 +154,7 @@ Measured on the DK with a Windows 11 PC (MediaTek adapter, `tools/sismo_dl.py
 | 0x0B | `UNSUPPORTED` | Not available on this hardware (battery before a gauge exists) |
 | 0x0C | `BAD_CONFIRM` | Erase-all confirmation wrong or expired |
 | 0x0D | `BUSY` | Another long operation is running (download, erase) |
-| 0x0E | `NOT_SYNCED` | Needs a synced clock (Start all with a start time; from step 9c also a start while not locked without `allow_unsynced`) |
+| 0x0E | `NOT_SYNCED` | Needs a locked clock: a start while not locked without `allow_unsynced`, or Start all with a start time (step 9c) |
 | 0x0F | `INTERNAL` | Anything else; details in the node log |
 
 ## 5. Commands
@@ -257,11 +259,12 @@ Request:
 
 - The protocol 1 form (20 bytes, no `start_flags`) is still accepted and read
   as `start_flags` 0.
-- From step 9c: a node that is not locked answers `NOT_SYNCED` and starts
-  nothing, unless bit 0 is set. The host warns ("not locked to the receiver
-  clock") and asks the user, then sends again with bit 0. A session started
-  unsynced keeps local time to its end (`TIME_SYNCED` clear in every block);
-  one started synced keeps receiver time to its end (handoff §11).
+- A node that is not locked (`GET_TIME` `sync_state` below 2) answers
+  `NOT_SYNCED` and starts nothing, unless bit 0 is set (step 9c). The host
+  warns ("not locked to the receiver clock") and asks the user, then sends
+  again with bit 0. A session started unsynced keeps local time to its end
+  (`TIME_SYNCED` clear in every block); one started locked keeps receiver
+  time to its end, bit 0 or not (handoff §11).
 
 Response: u32 `session_id`, u32 `first_block`.
 
@@ -273,10 +276,10 @@ Possible errors: `RECORDING`, `EXISTS`, `FLASH_FULL`, `SENSOR_ERROR`, `BUSY`,
 protocol 1 form).
 - `start_at_us` = 0 means start now.
 - Otherwise the node starts when its synced clock reaches that time, so the 4
-  nodes start on the same sample period. That needs a synced clock, else
+  nodes start on the same sample period. That needs a locked clock, else
   `NOT_SYNCED`, whatever `start_flags` says. Until the scheduled start is
-  built (step R7 with node step 9) a synced node answers `UNSUPPORTED` to a
-  future start time.
+  built (receiver step R7) a locked node answers `UNSUPPORTED` to a future
+  start time.
 - The ZUBoard sends it to each node over its own connection, with the same
   ID and start time (**P-1**).
 
@@ -456,9 +459,34 @@ few seconds) and gets an exact pair (node time, receiver time).
 - **No response** (**P-6**), to save airtime.
 - The protocol 1 form (12 bytes: `central_time_us`, `beacon_seq`) and any
   other length are ignored.
-- What the node does with the pairs (acquire, lock, track, holdover, `epoch`
-  and `boot_id` rules) is node step 9c (handoff §11; SISMO_receiver
-  `docs/timesync.md` §5).
+- A queue-time beacon (bit 7) is ignored: the node pairs anchor beacons only.
+- What the node does with the pairs (step 9c, `src/timesync/sync_clock.c`;
+  handoff §11, TS-3 starting values):
+  - **Fit:** a line over the last 16 pairs of one receiver clock (`boot_id`,
+    `epoch`). Another clock, time going back, or 60 s without a pair starts
+    the fit again.
+  - **Acquire** (not recording, not locked): from the third pair, every
+    beacon steps the clock onto the fit. Until the first step, node times
+    stay local (`TIME_SYNCED` clear).
+  - **Lock** (not recording): 16 pairs, residual under 20 µs rms, rate moved
+    under 0.5 ppm over the last 8 beacons, clock within 20 µs of the fit.
+    Once locked, it stays locked while the residual and the clock error stay
+    under 20 µs (hysteresis: the rate test is for gaining the lock only, as a
+    receiver still steering its rate made the lock flap on the bench),
+    checked at each beacon.
+  - **Track** (locked, or recording synced): slew only, the rate set to the
+    fit's plus the error over 60 s, that correction capped at 20 ppm. A
+    change applies from the time the beacon is handled; earlier times keep
+    the previous rate, so no converted time moves.
+  - **Holdover:** no beacon, the clock goes on at its last rate; "locked"
+    clears 60 s after the last beacon.
+  - **Recording:** a session started unsynced only fills the fit; one started
+    locked slews only, never steps or locks again until it stops; its blocks
+    begun 5 min after the last beacon are `SYNC_DEGRADED` to its end
+    (log_format.md 3.2).
+  - **Another receiver clock** (`boot_id` or `epoch`): while recording,
+    measured only, the session holds on the old clock; otherwise the clock is
+    dropped (local times) and acquired again from the third pair.
 
 **`GET_TIME` (0x51)**: request empty.
 
@@ -466,10 +494,10 @@ Response:
 
 | Type | Field | Notes |
 | --- | --- | --- |
-| i64 | `now_us` | |
-| u8 | `sync_state` | 0 none, 1 coarse, 2 fine |
-| i32 | `last_correction_us` | |
-| u32 | `ms_since_sync` | |
+| i64 | `now_us` | Receiver UTC µs once the clock is acquired (and not in a session started unsynced), else µs since boot |
+| u8 | `sync_state` | 0 none (no beacon yet), 1 acquiring (or holdover past 60 s), 2 locked. Starts need 2 or `allow_unsynced` |
+| i32 | `last_correction_us` | Clock error at the last beacon used (fit minus clock, before the slew), or the last step; clamped to i32 (the first step is the whole UTC offset) |
+| u32 | `ms_since_sync` | Since the last beacon of the clock's receiver; `0xFFFFFFFF` if none |
 
 `now_us` is on the same time base as the sample timestamps (TIMER2 on the HFXO, through
 `timebase_from_local()`), and so is a session's `start_us`. Before 2026-12-25 it read the

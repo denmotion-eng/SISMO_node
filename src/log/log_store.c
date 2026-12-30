@@ -454,6 +454,7 @@ log_status_t log_store_start(log_store_t *st, const log_start_t *start,
         st->blocks_written  = 0U;
         st->samples_written = 0U;
         st->gap_count       = 0U;
+        st->degraded        = false;
         log_block_clear(st->buf);
         *session_id = id;
     }
@@ -491,6 +492,10 @@ log_status_t log_store_append(log_store_t *st, const log_sample_t *samples,
             if (st->hdr.sample_count == 0U)
             {
                 st->hdr.flags = time_synced ? LOG_FLAG_TIME_SYNCED : 0U;
+                if (time_synced && st->degraded)
+                {
+                    st->hdr.flags |= LOG_FLAG_SYNC_DEGRADED;
+                }
                 if (st->gap_pending)
                 {
                     st->hdr.flags  |= LOG_FLAG_GAP;
@@ -507,6 +512,14 @@ log_status_t log_store_append(log_store_t *st, const log_sample_t *samples,
         }
     }
     return rc;
+}
+
+void log_store_set_degraded(log_store_t *st)
+{
+    if ((st != NULL) && st->recording)
+    {
+        st->degraded = true;
+    }
 }
 
 log_status_t log_store_gap(log_store_t *st, uint32_t lost)

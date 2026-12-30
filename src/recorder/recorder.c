@@ -22,6 +22,7 @@
 #include "log_flash_zephyr.h"
 #include "recorder.h"
 #include "sampling.h"
+#include "timebase.h"
 
 LOG_MODULE_REGISTER(recorder, LOG_LEVEL_INF);
 
@@ -135,6 +136,7 @@ static log_status_t prv_stop_locked(uint8_t end_flags)
     {
         prv_note_error(rc);
     }
+    timebase_session(false, false);
     /* Chunks that arrived after the last stored one are dropped. */
     while (k_msgq_get(&s_chunk_q, &c, K_NO_WAIT) == 0)
     {
@@ -188,6 +190,12 @@ static void prv_store_chunk(const sampling_chunk_t *c)
     if ((c->lost_before > 0U) || c->time_step)
     {
         rc = log_store_gap(&s_store, c->lost_before);
+    }
+    /* A synced session past the holdover limit (step 9c): the blocks from
+     * here on are SYNC_DEGRADED. */
+    if (c->synced && timebase_session_degraded())
+    {
+        log_store_set_degraded(&s_store);
     }
     /* Split at block boundaries so each block's t0 is offset with the
      * measured period (the store would use the nominal rate). */
@@ -399,6 +407,7 @@ int32_t recorder_start(uint32_t duration_s, const char *name,
     }
 
     (void)k_mutex_lock(&s_lock, K_FOREVER);
+    timebase_session(true, false);  /* local Start: local time */
     rc = log_store_start(&s_store, &p, session_id);
     if (rc == LOG_OK)
     {
@@ -430,6 +439,7 @@ int32_t recorder_start(uint32_t duration_s, const char *name,
     else
     {
         prv_note_error(rc);
+        timebase_session(false, false);
     }
     (void)k_mutex_unlock(&s_lock);
 

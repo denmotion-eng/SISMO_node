@@ -39,6 +39,7 @@ extern "C" {
 #define LOG_FLAG_TIME_SYNCED    (0x0001U)
 #define LOG_FLAG_SESSION_END    (0x0002U)
 #define LOG_FLAG_GAP            (0x0004U)
+#define LOG_FLAG_SYNC_DEGRADED  (0x0008U)
 
 /** ADXL313 range codes, as in DATA_FORMAT[1:0]. */
 #define LOG_RANGE_MAX           (3U)

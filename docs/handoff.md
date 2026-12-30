@@ -235,6 +235,36 @@ SISMO_node/
       16-pair fit predicts the next beacon to 1.54 µs rms, worst 4.5 µs. The extra µs over the
       spike come mostly from the receiver's own loop steering its rate in track (−2.1 to
       −0.3 ppm), the same for every node. Build (normal): app flash 373,460 B, RAM 307,168 B.
+    - **Node clock (step 9c, 2026-12-30): acquire, lock, track, holdover built.**
+      `src/timesync/sync_clock.c` (host-tested, `tests/sync_clock`, 14 tests) behind
+      `timebase.c`; rules in `protocol.md` §5.5. TS-3 values as approved, plus choices made
+      while building it: track time constant 60 s (the offset error over 60 s added to the
+      fit's rate, capped at 20 ppm); a gap of 60 s restarts the pair fit; the lock also needs
+      the clock within 20 µs of the fit; a rate change applies from the time the beacon is
+      handled, earlier times keep the previous rate, so no converted time moves. Starts need
+      the lock or `allow_unsynced` (`NOT_SYNCED`); `GET_TIME` gives `sync_state` 0 none,
+      1 acquiring, 2 locked, the last correction and the time since the last beacon;
+      `SYNC_DEGRADED` is block flag bit 3 (log_format.md 3.2).
+      **Lock hysteresis (decided by Denis 2026-12-30):** the first bench run flapped (locked,
+      unlocked, relocked twice in a minute, each drop then stepping the clock about 5 µs)
+      because the rate test (spread under 0.5 ppm over 8 beacons) was re-checked while
+      locked, and the receiver was still steering its own rate after locking (31.2 to
+      32.5 ppm against the node in a minute; the spread sat at 0.49–0.60). Now the full test
+      gains the lock; once locked, the node stays locked while the residual and the clock
+      error stay under 20 µs and beacons keep coming.
+      Bench (DK node 1, XIAO `91a66ac` on the PC clock as GPS, 7 min, run 2 with hysteresis):
+      start with flags 0 before the lock `NOT_SYNCED`, after it OK; locked 94 s after the
+      receiver was set (the receiver beacons only once locked itself, about 77 s), then 0
+      unlocks and 0 steps in 147 beacons, spread up to 0.72 ppm; error before each correction
+      2.6 µs rms, worst 8.0 µs. Session 27 (20 s, downloaded through the receiver): 98 blocks,
+      all `TIME_SYNCED`, none `SYNC_DEGRADED`, 0 gaps; in run 1 the first block of session 26
+      was at the UTC second the start was sent. Receiver rebooted: still locked 35 s later,
+      acquiring at 71 s (limit 60 s). New `epoch` (receiver stepped) and new `boot_id`
+      (receiver rebooted), not recording: dropped and locked again on the new clock.
+      Not tested on the board: `SYNC_DEGRADED` (5 min without a beacon while recording) and
+      a new receiver clock while recording (host tests only). Build (normal): app flash
+      377,744 B, RAM 307,688 B. SISMO_web's `REC_START_ALL` has no `allow_unsynced`, so it
+      now gets `NOT_SYNCED` from a node that is not locked (always, over the PC's Bluetooth).
     - **Fallback kept:** B stays possible. `SYNC_BEACON` flags bit 7 marks a queue-time (B)
       beacon.
   - **Node clock starting values (TS-3), approved by Denis 2026-12-29:** acquire after 3 beacons

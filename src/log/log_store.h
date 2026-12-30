@@ -61,6 +61,7 @@ typedef struct
     uint8_t            pos;          /**< Its record in index.rec[]         */
     log_block_hdr_t    hdr;          /**< Header of the block being built   */
     bool               gap_pending;
+    bool               degraded;     /**< Synced session past holdover  */
     uint32_t           sample_index;
     uint32_t           blocks_written;
     uint32_t           samples_written;
@@ -96,6 +97,12 @@ log_status_t log_store_append(log_store_t *st, const log_sample_t *samples,
  * written as it is, and the next one starts with LOG_FLAG_GAP.
  */
 log_status_t log_store_gap(log_store_t *st, uint32_t lost);
+
+/**
+ * The session is past its holdover limit (step 9c): every synced block
+ * begun from now to the end of the session gets LOG_FLAG_SYNC_DEGRADED.
+ */
+void log_store_set_degraded(log_store_t *st);
 
 /** Write the last block (with LOG_FLAG_SESSION_END) and close the record. */
 log_status_t log_store_stop(log_store_t *st, uint8_t end_flags);

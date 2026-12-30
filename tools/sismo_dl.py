@@ -111,6 +111,7 @@ SAMPLES_PER_BLOCK = 676
 FLAG_TIME_SYNCED = 0x0001
 FLAG_SESSION_END = 0x0002
 FLAG_GAP = 0x0004
+FLAG_SYNC_DEGRADED = 0x0008  # step 9c: synced, past the holdover limit
 
 assert HDR_LEN == 40
 
@@ -732,8 +733,9 @@ def cmd_info(node: Node, args) -> None:
         print(f"Battery     {STATUS.get(bat.status, bat.status)}")
     now_us, sync, corr, since = struct.unpack(
         "<qBiI", node.request("GET_TIME").payload)
-    print(f"Time        {now_us / 1e6:.3f} s "
-          f"({['not synced', 'coarse', 'fine'][min(sync, 2)]})")
+    ago = "never" if since == 0xFFFFFFFF else f"{since / 1000:.1f} s ago"
+    print(f"Time        {now_us / 1e6:.6f} s ({SYNC_STATE.get(sync, sync)}; "
+          f"last beacon {ago}, last correction {corr} µs)")
 
 
 def cmd_list(node: Node, args) -> None:
@@ -1229,6 +1231,8 @@ def timing_report(a_idx: np.ndarray, a_t: np.ndarray,
     local jitter, gaps (the numbers sess verify prints on the node)."""
     rep: dict = {"blocks": len(blocks),
                  "gaps": sum(1 for b in blocks if b.flags & FLAG_GAP),
+                 "degraded": sum(1 for b in blocks
+                                 if b.flags & FLAG_SYNC_DEGRADED),
                  "session_end": bool(blocks[-1].flags & FLAG_SESSION_END)}
     seqs = [b.seq for b in blocks]
     rep["missing_seq"] = (seqs[-1] - seqs[0] + 1) - len(seqs)
@@ -1327,6 +1331,9 @@ def print_report(timed: Timed, counts: dict[str, int]) -> None:
     checks = ", ".join(f"{v} {k}" for k, v in sorted(counts.items()))
     print(f"Blocks: {checks}; {rep['gaps']} with GAP, {rep['missing_seq']} "
           f"missing; SESSION_END {'yes' if rep['session_end'] else 'no'}")
+    if rep.get("degraded", 0):
+        print(f"Sync: {rep['degraded']} blocks SYNC_DEGRADED (over 5 min "
+              "without a beacon: still receiver time, accuracy not guaranteed)")
     print(f"Samples: {len(timed.t_s)}, time base "
           f"{'synced (UTC)' if timed.synced else 'node-local (since boot)'}")
     if "fitted_rate_hz" in rep:

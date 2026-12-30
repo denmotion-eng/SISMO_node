@@ -35,6 +35,7 @@ target_sources(app PRIVATE
     src/log/log_flash_zephyr.c
     src/recorder/recorder.c
     src/timesync/timebase.c
+    src/timesync/sync_clock.c
     src/timesync/anchor.c
     src/timesync/tie_fit.c
     src/timesync/anchor_ring.c

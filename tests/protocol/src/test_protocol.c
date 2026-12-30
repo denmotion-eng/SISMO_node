@@ -56,6 +56,35 @@ static void fake_sampling_stop(void *ctx)
     g_sampling_stops++;
 }
 
+static uint8_t  g_sync_state;      /* GET_TIME sync_state the hook gives */
+static uint32_t g_sessions;        /* clock_session(true) calls          */
+static uint32_t g_session_ends;    /* clock_session(false) calls         */
+static bool     g_session_synced;  /* synced of the last start           */
+static bool     g_clock_recording;
+
+static int32_t fake_get_time(void *ctx, proto_time_t *t)
+{
+    ARG_UNUSED(ctx);
+    t->now_us     = 0;
+    t->sync_state = g_sync_state;
+    return 0;
+}
+
+static void fake_clock_session(void *ctx, bool recording, bool synced)
+{
+    ARG_UNUSED(ctx);
+    g_clock_recording = recording;
+    if (recording)
+    {
+        g_sessions++;
+        g_session_synced = synced;
+    }
+    else
+    {
+        g_session_ends++;
+    }
+}
+
 static proto_beacon_t g_beacon;   /* last beacon the hook got */
 
 static void fake_beacon(void *ctx, const proto_beacon_t *b)
@@ -141,6 +170,8 @@ static void before(void *fixture)
     ops.sampling_start = fake_sampling_start;
     ops.sampling_stop  = fake_sampling_stop;
     ops.sync_beacon    = fake_beacon;
+    ops.get_time       = fake_get_time;
+    ops.clock_session  = fake_clock_session;
     proto_config_default(&cfg);
     zassert_equal(proto_init(&g_ctx, &g_store, &ops, &cfg, &ver), 0, "init");
 
@@ -151,6 +182,11 @@ static void before(void *fixture)
     g_sampling_stops = 0U;
     g_beacons = 0U;
     g_seq = 0U;
+    g_sync_state = PROTO_SYNC_LOCKED;  /* most tests: a synced node */
+    g_sessions = 0U;
+    g_session_ends = 0U;
+    g_session_synced = false;
+    g_clock_recording = false;
 }
 
 ZTEST_SUITE(protocol, NULL, NULL, before, NULL, NULL);
@@ -473,8 +509,12 @@ ZTEST(protocol, test_duration_and_sensor_failure)
 
         le_put_i64(&p[20], 123456789LL);
         g_sampling_rc = 0;
+        g_sync_state = PROTO_SYNC_ACQUIRING;
         zassert_equal(cmd(PROTO_CMD_REC_START_ALL, p, sizeof(p)),
                       PROTO_ST_NOT_SYNCED, "future start needs sync");
+        g_sync_state = PROTO_SYNC_LOCKED;
+        zassert_equal(cmd(PROTO_CMD_REC_START_ALL, p, sizeof(p)),
+                      PROTO_ST_UNSUPPORTED, "locked: future start is R7");
         le_put_i64(&p[20], 0);
         zassert_equal(cmd(PROTO_CMD_REC_START_ALL, p, sizeof(p)),
                       PROTO_ST_OK, "start all now");
@@ -506,12 +546,61 @@ ZTEST(protocol, test_start_flags)
     /* REC_START_ALL: start_at_us after the flags, at offset 21. */
     p[20] = PROTO_START_ALLOW_UNSYNCED;
     le_put_i64(&p[21], 123456789LL);
+    g_sync_state = PROTO_SYNC_ACQUIRING;
     zassert_equal(cmd(PROTO_CMD_REC_START_ALL, p, 29U), PROTO_ST_NOT_SYNCED,
                   "future start needs sync, flag or not");
     le_put_i64(&p[21], 0);
     zassert_equal(cmd(PROTO_CMD_REC_START_ALL, p, 29U), PROTO_ST_OK,
                   "start all now, new form");
     zassert_equal(g_ctx.start_flags, PROTO_START_ALLOW_UNSYNCED, "");
+}
+
+/* Step 9c: not locked and no allow_unsynced: NOT_SYNCED, nothing started.
+ * The session tells the clock its base (synced = locked at the start) and
+ * its end. */
+ZTEST(protocol, test_start_needs_lock_or_flag)
+{
+    static const uint8_t states[] = { PROTO_SYNC_NONE, PROTO_SYNC_ACQUIRING };
+    uint8_t              p[29] = { 0 };
+    uint32_t             i;
+
+    for (i = 0U; i < ARRAY_SIZE(states); i++)
+    {
+        g_sync_state = states[i];
+        zassert_equal(cmd(PROTO_CMD_REC_START, p, 21U), PROTO_ST_NOT_SYNCED,
+                      "state %u", states[i]);
+        zassert_equal(cmd(PROTO_CMD_REC_START, p, 20U), PROTO_ST_NOT_SYNCED,
+                      "old form: flags 0");
+        zassert_equal(cmd(PROTO_CMD_REC_START_ALL, p, 29U),
+                      PROTO_ST_NOT_SYNCED, "start all");
+        zassert_false(g_store.recording, "nothing started");
+        zassert_equal(g_sessions, 0U, "clock untouched");
+    }
+
+    p[20] = PROTO_START_ALLOW_UNSYNCED;
+    zassert_equal(cmd(PROTO_CMD_REC_START, p, 21U), PROTO_ST_OK, "allowed");
+    zassert_equal(g_sessions, 1U, "");
+    zassert_false(g_session_synced, "started unsynced");
+    zassert_true(g_clock_recording, "");
+    zassert_equal(cmd0(PROTO_CMD_REC_STOP), PROTO_ST_OK, "");
+    zassert_false(g_clock_recording, "session end told");
+
+    g_sync_state = PROTO_SYNC_LOCKED;
+    zassert_equal(cmd(PROTO_CMD_REC_START, p, 21U), PROTO_ST_OK,
+                  "locked, flag set");
+    zassert_true(g_session_synced, "synced: the flag only allows");
+    zassert_equal(cmd0(PROTO_CMD_REC_STOP), PROTO_ST_OK, "");
+
+    p[20] = 0U;
+    zassert_equal(cmd(PROTO_CMD_REC_START_ALL, p, 29U), PROTO_ST_OK,
+                  "locked, flag clear");
+    zassert_true(g_session_synced, "");
+
+    /* A start that fails after the clock was told ends the session too. */
+    zassert_equal(cmd0(PROTO_CMD_REC_STOP), PROTO_ST_OK, "");
+    g_sampling_rc = -5;
+    zassert_equal(cmd(PROTO_CMD_REC_START, p, 21U), PROTO_ST_SENSOR_ERROR, "");
+    zassert_false(g_clock_recording, "");
 }
 
 /* A timed session stopped outside the protocol (the firmware's recorder

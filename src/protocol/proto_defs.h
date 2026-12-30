@@ -20,6 +20,11 @@
 #define PROTO_START_ALLOW_UNSYNCED (0x01U)
 #define PROTO_START_FLAGS_KNOWN    (PROTO_START_ALLOW_UNSYNCED)
 
+/* GET_TIME sync_state (step 9c). */
+#define PROTO_SYNC_NONE            (0U)
+#define PROTO_SYNC_ACQUIRING       (1U)
+#define PROTO_SYNC_LOCKED          (2U)
+
 /* ---- Command IDs ------------------------------------------------------- */
 
 #define PROTO_CMD_GET_VERSION       (0x10U)

@@ -60,7 +60,7 @@ typedef struct
 typedef struct
 {
     int64_t  now_us;
-    uint8_t  sync_state;      /**< 0 none, 1 coarse, 2 fine           */
+    uint8_t  sync_state;      /**< PROTO_SYNC_*: none, acquiring, locked */
     int32_t  last_correction_us;
     uint32_t ms_since_sync;
 } proto_time_t;
@@ -114,6 +114,8 @@ typedef struct
     int32_t  (*config_save)(void *ctx, const proto_config_t *cfg);
     void     (*sync_beacon)(void *ctx, const proto_beacon_t *b);
     int32_t  (*get_time)(void *ctx, proto_time_t *t);
+    /** A session starts (synced: on receiver time) or stops (step 9c). */
+    void     (*clock_session)(void *ctx, bool recording, bool synced);
     void     (*reboot)(void *ctx);     /**< Must defer ~100 ms        */
     void     (*enter_dfu)(void *ctx);
     void     *ctx;

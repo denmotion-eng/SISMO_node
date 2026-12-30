@@ -100,14 +100,38 @@ static uint8_t prv_save(proto_ctx_t *ctx)
     return st;
 }
 
+static void prv_clock_session(const proto_ctx_t *ctx, bool recording,
+                              bool synced)
+{
+    if (ctx->ops.clock_session != NULL)
+    {
+        ctx->ops.clock_session(ctx->ops.ctx, recording, synced);
+    }
+}
+
+/* Node clock locked to the receiver (GET_TIME sync_state, step 9c). */
+static bool prv_locked(const proto_ctx_t *ctx)
+{
+    proto_time_t t;
+
+    (void)memset(&t, 0, sizeof(t));
+    return (ctx->ops.get_time != NULL) &&
+           (ctx->ops.get_time(ctx->ops.ctx, &t) == 0) &&
+           (t.sync_state == PROTO_SYNC_LOCKED);
+}
+
 static log_status_t prv_stop_recording(proto_ctx_t *ctx, uint8_t end_flags)
 {
+    log_status_t rc;
+
     if (ctx->ops.sampling_stop != NULL)
     {
         ctx->ops.sampling_stop(ctx->ops.ctx);
     }
     ctx->stop_at_valid = false;
-    return log_store_stop(ctx->store, end_flags);
+    rc = log_store_stop(ctx->store, end_flags);
+    prv_clock_session(ctx, false, false);
+    return rc;
 }
 
 /* ---- Health ------------------------------------------------------------ */
@@ -188,6 +212,7 @@ static uint8_t prv_rec_start(proto_ctx_t *ctx, const proto_frame_t *req,
     uint32_t             id = 0U;
     int64_t              start_at;
     bool                 synced;
+    bool                 locked;
     log_status_t         rc;
     uint8_t              flags = 0U;
     uint16_t             at_ofs;
@@ -226,20 +251,28 @@ static uint8_t prv_rec_start(proto_ctx_t *ctx, const proto_frame_t *req,
         return PROTO_ST_BAD_PARAM;
     }
 
-    (void)memset(&start, 0, sizeof(start));
-    start.start_us = prv_now_us(ctx, &synced);
+    /* Step 9c: a start while not locked to the receiver clock needs
+     * allow_unsynced; a future start needs the lock whatever the flags. */
+    locked = prv_locked(ctx);
     if (all)
     {
         start_at = le_get_i64(&p[at_ofs]);
         if (start_at != 0)
         {
-            /* Start at a future synced time: comes with time sync
-             * (plan step 9). */
-            return synced ? PROTO_ST_UNSUPPORTED : PROTO_ST_NOT_SYNCED;
+            /* Start at a future synced time: step R7. */
+            return locked ? PROTO_ST_UNSUPPORTED : PROTO_ST_NOT_SYNCED;
         }
     }
+    if (!locked && ((flags & PROTO_START_ALLOW_UNSYNCED) == 0U))
+    {
+        return PROTO_ST_NOT_SYNCED;
+    }
 
-    /* Kept for the lock check of step 9c (NOT_SYNCED unless allowed). */
+    /* The session keeps this base to its end (handoff.md section 11): set
+     * it before reading the start time. */
+    prv_clock_session(ctx, true, locked);
+    (void)memset(&start, 0, sizeof(start));
+    start.start_us    = prv_now_us(ctx, &synced);
     ctx->start_flags  = flags;
     start.session_id  = le_get_u32(&p[0]);
     start.rate_hz     = ctx->cfg.rate_hz;
@@ -253,6 +286,7 @@ static uint8_t prv_rec_start(proto_ctx_t *ctx, const proto_frame_t *req,
     rc = log_store_start(ctx->store, &start, &id);
     if (rc != LOG_OK)
     {
+        prv_clock_session(ctx, false, false);
         return prv_map(rc);
     }
 
@@ -262,6 +296,7 @@ static uint8_t prv_rec_start(proto_ctx_t *ctx, const proto_frame_t *req,
     {
         /* No data: drop the empty session again. */
         (void)log_store_stop(ctx->store, 0U);
+        prv_clock_session(ctx, false, false);
         (void)log_store_erase_session(ctx->store, id);
         return PROTO_ST_SENSOR_ERROR;
     }
