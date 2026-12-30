@@ -733,6 +733,19 @@ int64_t sampling_local_us(void)
     return t;
 }
 
+bool sampling_local_from_timer(uint32_t timer, int64_t *local_us)
+{
+    int64_t up_us;
+
+    if (!s_ts_ok || (local_us == NULL))
+    {
+        return false;
+    }
+    up_us     = (int64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks());
+    *local_us = s_up0_us + timebase_extend_us(up_us - s_up0_us, timer - s_timer0);
+    return true;
+}
+
 int32_t sampling_read_id(adxl313_id_t *id)
 {
     int32_t rc;

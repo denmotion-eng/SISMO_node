@@ -44,6 +44,13 @@ uint32_t ts_capture_edge(void);
 /** Current timer value (software capture on a second channel). */
 uint32_t ts_capture_now(void);
 
+/** DPPI task address of the tie capture (CAPTURE[2]), for the app RTC0
+ *  COMPARE event (step 9a, src/timesync/anchor.c). */
+uint32_t ts_capture_tie_task(void);
+
+/** Timer value latched by the last tie capture. */
+uint32_t ts_capture_tie(void);
+
 /**
  * Time reference taken at init: a timer value and the system uptime (us)
  * at the same moment, to express edge times as microseconds since boot.

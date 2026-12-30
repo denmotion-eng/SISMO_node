@@ -31,6 +31,14 @@ int32_t anchor_init(void);
 uint64_t anchor_ctrl_time_us(void);
 
 /**
+ * @brief  Map a controller time (an anchor point, us) onto local time, the
+ *         sample clock (TIMER2) of sampling_local_us(), through the tie
+ *         fit (step 9a). Any thread.
+ * @return false while the tie has too few pairs.
+ */
+bool anchor_to_local(uint64_t ctrl_us, int64_t *local_us);
+
+/**
  * @brief  The latest anchor point of the link.
  * @return true and the values set; false if none was reported yet.
  */

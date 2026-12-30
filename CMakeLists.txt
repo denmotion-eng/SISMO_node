@@ -36,6 +36,7 @@ target_sources(app PRIVATE
     src/recorder/recorder.c
     src/timesync/timebase.c
     src/timesync/anchor.c
+    src/timesync/tie_fit.c
     src/health/temp_sensor.c
     src/protocol/proto_service.c
     src/transport/usb/usb_transport.c

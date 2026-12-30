@@ -83,6 +83,13 @@ int32_t sampling_read_id(adxl313_id_t *id);
  */
 int64_t sampling_local_us(void);
 
+/**
+ * A timer value latched within the last few minutes (a hardware capture),
+ * in the same local microseconds as sampling_local_us().
+ * @return false before the timestamp timer runs.
+ */
+bool sampling_local_from_timer(uint32_t timer, int64_t *local_us);
+
 /** Largest number of samples in one chunk handed to the sink. */
 #define SAMPLING_CHUNK_MAX  (24U)
 

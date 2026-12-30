@@ -214,8 +214,23 @@ SISMO_node/
       reads 558 µs to 2.7 ms after each anchor, never before it, so the mirror works. Code:
       `src/timesync/anchor.{h,c}`; log option `SISMO_ANCHOR_SPIKE_LOG`, off by default. Not
       covered, still a risk for step 9: the tie between the mirror (LFXO) and TIMER2 (HFXO).
+    - **Tie result (step 9a, 2026-12-29): the LFXO–HFXO tie works, risk closed.** Once a second
+      the mirror's RTC0 COMPARE[0] event captures TIMER2 (CAPTURE[2]) through DPPI; a line fit
+      over the last 16 pairs (`src/timesync/tie_fit.c`, host-tested) maps anchor times onto the
+      sample clock (`anchor_to_local()`). DK, 15 min, 899 pairs, none missed: a 16-pair fit
+      predicts the next pair (1 s ahead) to 0.34 µs rms, worst 1.04 µs (8 pairs: 0.39 / 1.21;
+      64 pairs: 0.31 / 0.74; the floor is TIMER2's 1 µs step). HFXO runs 14.32 ppm slow against
+      LFXO, moving +34 ppb over the 15 min (warming); 20 s after boot it was −13.3 ppm, so a
+      node's tie settles within about a minute of power-up. One straight line over the whole run
+      is off by 1.58 µs rms, hence the rolling fit.
     - **Fallback kept:** B stays possible. `SYNC_BEACON` flags bit 7 marks a queue-time (B)
       beacon.
+  - **Node clock starting values (TS-3), approved by Denis 2026-12-29:** acquire after 3 beacons
+    (fit offset and rate, then step; not recording); lock on a line fit over the last 16 pairs,
+    locked when the residuals stay under 20 µs RMS and the rate moves under 0.5 ppm over 8
+    beacons; track (and recording) by slew only, capped at 20 ppm; holdover at the last rate,
+    "locked" cleared after 60 s without a beacon; `SYNC_DEGRADED` after 5 min without a beacon in
+    a synced session. All to measure in step 9 (SISMO_receiver `docs/timesync.md` §5).
   - **Decided by Denis, node changes:**
     - `SYNC_BEACON` grows from 12 to 20 bytes: i64 `central_time_us`, u32 `beacon_seq`, u16
       `event_counter`, u8 `epoch` (incremented at each receiver step: drop the sync and acquire

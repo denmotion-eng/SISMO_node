@@ -4,6 +4,8 @@
  *
  * INT1 pin -> GPIOTE IN event -> DPPI channel -> TIMER TASKS_CAPTURE[0].
  * Software reads of the current time use TASKS_CAPTURE[1].
+ * The LFXO-HFXO tie (step 9a) uses TASKS_CAPTURE[2], triggered by the
+ * app RTC0 COMPARE[0] event (src/timesync/anchor.c).
  */
 
 #include <errno.h>
@@ -29,6 +31,7 @@
 
 #define TS_CC_EDGE      (NRF_TIMER_CC_CHANNEL0)
 #define TS_CC_NOW       (NRF_TIMER_CC_CHANNEL1)
+#define TS_CC_TIE       (NRF_TIMER_CC_CHANNEL2)
 
 /* HFXO start-up is about 0.3 ms on the DK; allow far more. */
 #define TS_HFXO_WAIT_US     (100U)
@@ -156,6 +159,16 @@ uint32_t ts_capture_edge(void)
 uint32_t ts_capture_now(void)
 {
     return nrfx_timer_capture(&s_timer, TS_CC_NOW);
+}
+
+uint32_t ts_capture_tie_task(void)
+{
+    return nrfx_timer_capture_task_address_get(&s_timer, TS_CC_TIE);
+}
+
+uint32_t ts_capture_tie(void)
+{
+    return nrfx_timer_capture_get(&s_timer, TS_CC_TIE);
 }
 
 void ts_capture_ref(uint32_t *timer, int64_t *uptime_us)
