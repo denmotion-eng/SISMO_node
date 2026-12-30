@@ -22,6 +22,7 @@
 #include <app_version.h>
 
 #include "preview.h"
+#include "pulse_in.h"
 #include "proto_service.h"
 #include "recorder.h"
 #include "sampling.h"
@@ -132,6 +133,13 @@ int main(void)
     {
         /* commands over USB and BLE, preview over BLE */
     }
+
+#if defined(CONFIG_SISMO_SYNC_PULSE)
+    if (pulse_in_init() != 0)
+    {
+        LOG_ERR("sync pulse input not available");
+    }
+#endif
 
     for (;;)
     {

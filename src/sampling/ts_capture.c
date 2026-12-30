@@ -6,6 +6,8 @@
  * Software reads of the current time use TASKS_CAPTURE[1].
  * The LFXO-HFXO tie (step 9a) uses TASKS_CAPTURE[2], triggered by the
  * app RTC0 COMPARE[0] event (src/timesync/anchor.c).
+ * The bench sync pulse (step 9d, TS-6) uses TASKS_CAPTURE[3], triggered
+ * by the GPIOTE IN event of its pin (src/timesync/pulse_in.c).
  */
 
 #include <errno.h>
@@ -32,6 +34,7 @@
 #define TS_CC_EDGE      (NRF_TIMER_CC_CHANNEL0)
 #define TS_CC_NOW       (NRF_TIMER_CC_CHANNEL1)
 #define TS_CC_TIE       (NRF_TIMER_CC_CHANNEL2)
+#define TS_CC_PULSE     (NRF_TIMER_CC_CHANNEL3)
 
 /* HFXO start-up is about 0.3 ms on the DK; allow far more. */
 #define TS_HFXO_WAIT_US     (100U)
@@ -178,4 +181,44 @@ void ts_capture_ref(uint32_t *timer, int64_t *uptime_us)
         *timer     = s_ref_timer;
         *uptime_us = s_ref_up_us;
     }
+}
+
+int32_t ts_capture_pulse_init(const struct device *gpio_port,
+                              uint32_t abs_pin)
+{
+    nrfx_gpiote_t      *gpiote;
+    nrfx_gppi_handle_t  gppi;
+    uint8_t             ch = 0U;
+    int32_t             rc;
+
+    if ((gpio_port == NULL) || !s_ready)
+    {
+        return -EINVAL;
+    }
+    gpiote = (nrfx_gpiote_t *)gpio_nrf_gpiote_by_port_get(gpio_port);
+    if (gpiote == NULL)
+    {
+        return -ENODEV;
+    }
+    /* The pin's interrupt must already own a GPIOTE IN channel. */
+    rc = (int32_t)nrfx_gpiote_channel_get(gpiote, (nrfx_gpiote_pin_t)abs_pin,
+                                          &ch);
+    if (rc != 0)
+    {
+        return -ENOENT;
+    }
+    rc = (int32_t)nrfx_gppi_conn_alloc(
+        nrfx_gpiote_in_event_address_get(gpiote, (nrfx_gpiote_pin_t)abs_pin),
+        nrfx_timer_capture_task_address_get(&s_timer, TS_CC_PULSE), &gppi);
+    if (rc < 0)
+    {
+        return rc;
+    }
+    nrfx_gppi_conn_enable(gppi);
+    return 0;
+}
+
+uint32_t ts_capture_pulse(void)
+{
+    return nrfx_timer_capture_get(&s_timer, TS_CC_PULSE);
 }

@@ -52,6 +52,17 @@ uint32_t ts_capture_tie_task(void);
 uint32_t ts_capture_tie(void);
 
 /**
+ * Bench sync pulse (step 9d, TS-6): link the GPIOTE IN event of abs_pin
+ * (whose interrupt is already configured) to CAPTURE[3]. After
+ * ts_capture_init().
+ */
+int32_t ts_capture_pulse_init(const struct device *gpio_port,
+                              uint32_t abs_pin);
+
+/** Timer value latched at the last sync pulse edge. Safe in an ISR. */
+uint32_t ts_capture_pulse(void);
+
+/**
  * Time reference taken at init: a timer value and the system uptime (us)
  * at the same moment, to express edge times as microseconds since boot.
  * The two are read back to back, a few microseconds apart.

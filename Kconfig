@@ -62,6 +62,14 @@ config SISMO_ANCHOR_SPIKE_LOG
 	  multiple of 32, with the mirrored controller clock, to match with the
 	  receiver's log offline (step 9, sync method D, spike TS-8).
 
+config SISMO_SYNC_PULSE
+	bool "Bench sync pulse input for the wire measurement (TS-6)"
+	default n
+	help
+	  Capture the receiver's sync pulse on sync-pulse-gpios (zephyr,user)
+	  with TIMER2 CAPTURE[3] and log each edge with the node's UTC of it
+	  (step 9d). Bench only: build with pulse.conf.
+
 endmenu
 
 source "Kconfig.zephyr"

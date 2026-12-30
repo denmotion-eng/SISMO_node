@@ -89,3 +89,12 @@
 		sismo,proto-uart = &sismo_cdc;
 	};
 };
+
+/* Bench sync pulse input (step 9d, TS-6, CONFIG_SISMO_SYNC_PULSE, off by
+ * default): Arduino D3 (P1.05), wired to the receiver XIAO's D0, plus GND.
+ * Its GPIOTE IN event captures TIMER2 (src/timesync/pulse_in.c). */
+/ {
+	zephyr,user {
+		sync-pulse-gpios = <&arduino_header ARDUINO_HEADER_R3_D3 GPIO_ACTIVE_HIGH>;
+	};
+};

@@ -265,6 +265,20 @@ SISMO_node/
       a new receiver clock while recording (host tests only). Build (normal): app flash
       377,744 B, RAM 307,688 B. SISMO_web's `REC_START_ALL` has no `allow_unsynced`, so it
       now gets `NOT_SYNCED` from a node that is not locked (always, over the PC's Bluetooth).
+    - **Wire measurement (step 9d, TS-6, 2026-12-30): 2.7 µs rms, worst 9.5 µs locked over
+      30 min.** The receiver toggles XIAO D0 once a second at an exact RTC1 tick (PPI → GPIOTE)
+      and logs its UTC of it; the node captures each edge on Arduino D3 (P1.05) with TIMER2
+      CAPTURE[3] (GPIOTE → DPPI, as INT1) and logs its own UTC (`src/timesync/pulse_in.c`).
+      Bench only: `pulse.conf` (`CONFIG_SISMO_SYNC_PULSE`) on both sides, wires D0 → D3 and GND;
+      scripts `tools/bench/` (`bench_9d.py`, `wire_check.py`). Node UTC minus receiver UTC of
+      each edge, 44 min, PC clock as GPS: locked 1,801 edges, mean +0.99 µs, rms 2.73 µs, worst
+      9.5 µs; during 5 downloads (40 s) 1.36 µs rms, worst 2.5 µs; acquiring 5.9 µs rms; 5 min
+      without beacons (node off the receiver's list) up to 56.5 µs, an upper bound because the
+      receiver was still steered by the PC clock (it moved up to about 145 µs from its own
+      starting rate in that time); relocked 18 s after reconnecting. No edge lost. About 100
+      times under the RD-4 target (about 1 ms between nodes). Details: SISMO_receiver
+      `docs/timesync.md` §8. Still to measure: the node's own holdover drift with the receiver
+      free-running too, and crystal drift over hours. Build (pulse image): app flash 378,608 B.
     - **Fallback kept:** B stays possible. `SYNC_BEACON` flags bit 7 marks a queue-time (B)
       beacon.
   - **Node clock starting values (TS-3), approved by Denis 2026-12-29:** acquire after 3 beacons

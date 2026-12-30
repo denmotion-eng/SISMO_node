@@ -56,6 +56,10 @@ target_sources(app PRIVATE
 target_sources_ifdef(CONFIG_SISMO_CPU_CLOCK_128MHZ app PRIVATE
     src/common/cpu_clock.c)
 
+# Bench sync pulse input (step 9d, TS-6), pulse.conf only.
+target_sources_ifdef(CONFIG_SISMO_SYNC_PULSE app PRIVATE
+    src/timesync/pulse_in.c)
+
 # SISMO copy of the USB CDC ACM class (Apache-2.0, from Zephyr); it uses the
 # stack's private usbd_msg.h like the upstream class does.
 if(CONFIG_SISMO_CDC_ACM)
