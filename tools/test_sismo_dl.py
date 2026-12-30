@@ -387,7 +387,8 @@ def test_request_all_collects_one_answer_per_node():
         return [(nid, node_frame(fr[2], fr[3], struct.pack("<II", 7, b), st))
                 for nid, b, st in ((1, 10, 0), (2, 20, 0))]
     rx = fake_receiver(answer)
-    got = rx.request_all("REC_START_ALL", bytes(29), {1, 2})
+    got, result = rx.request_all("REC_START_ALL", bytes(29), {1, 2})
+    assert result is None
     assert sorted(got) == [1, 2]
     assert struct.unpack("<II", got[2].payload) == (7, 20)
     assert len(rx.ser.sent) == 1, "sent once, never retried"
@@ -399,5 +400,35 @@ def test_request_all_receiver_answer_for_all():
         fr = s.cobs_decode(wire[1:-1])[1:]
         return [(s.ADDR_ALL, node_frame(fr[2], fr[3], b"", 0x20))]
     rx = fake_receiver(answer)
-    got = rx.request_all("REC_START_ALL", bytes(29), {1})
+    got, _ = rx.request_all("REC_START_ALL", bytes(29), {1})
     assert list(got) == [s.ADDR_ALL] and got[s.ADDR_ALL].status == 0x20
+
+
+def start_result(seq, sid, at, outcome, nodes):
+    return (struct.pack("<BIqBB", seq, sid, at, outcome, len(nodes))
+            + b"".join(bytes([n, st]) for n, st in nodes))
+
+
+def test_request_all_waits_for_start_result():
+    """R_START_RESULT (relay protocol 3): a split start is seen."""
+    def answer(wire):
+        fr = s.cobs_decode(wire[1:-1])[1:]
+        return [(1, node_frame(fr[2], fr[3], struct.pack("<II", 7, 10), 0)),
+                (2, node_frame(fr[2], fr[3], b"", 0x03)),
+                (0, node_frame(s.R_EVT_START_RESULT, 0, start_result(
+                    (fr[3] - 1) & 0xFF, 7, 5, 0, [(1, 0)]))),  # older one
+                (0, node_frame(s.R_EVT_START_RESULT, 1, start_result(
+                    fr[3], 7, 5, 2, [(1, 0), (2, 0x03)])))]
+    rx = fake_receiver(answer)
+    got, result = rx.request_all("REC_START_ALL", bytes(29), {1, 2},
+                                 want_result=True)
+    assert sorted(got) == [1, 2]
+    assert result["outcome"] == 2 and result["nodes"] == {1: 0, 2: 3}
+    assert "SPLIT" in s.describe_start_result(result)
+    assert "node 2: BAD_PARAM" in s.describe_start_result(result)
+
+
+def test_parse_start_result_no_answer():
+    r = s.parse_start_result(start_result(4, 9, -1, 3, [(1, 0), (2, 0xFF)]))
+    assert (r["req_seq"], r["session_id"], r["start_at_us"]) == (4, 9, -1)
+    assert "node 2: no answer" in s.describe_start_result(r)

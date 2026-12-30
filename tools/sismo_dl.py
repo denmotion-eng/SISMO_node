@@ -72,7 +72,7 @@ STATUS = {
     # Answered by the SISMO receiver for a node (relay_protocol.md 3).
     0x20: "NO_NODE", 0x21: "NODE_LOST", 0x22: "RELAY_FULL",
     0x23: "RELAY_REFUSED", 0x24: "DOWNLOAD_ACTIVE", 0x25: "GPS_NOT_READY",
-    0x26: "NOT_ALL_SYNCED",
+    0x26: "NOT_ALL_SYNCED", 0x27: "NO_CLOCK",
 }
 ERASE_ALL_CODE = 0x45524153
 RANGE_G = {0: 0.5, 1: 1.0, 2: 2.0, 3: 4.0}
@@ -97,6 +97,11 @@ R_CMD = {
 }
 R_EVT_NODE_STATE = 0xF0
 R_EVT_SCAN_RESULT = 0xF1
+R_EVT_START_RESULT = 0xF2
+# R_START_RESULT outcome (relay protocol 3, SISMO_receiver RP-15).
+START_OUTCOME = {0: "every node started", 1: "no node started",
+                 2: "SPLIT: some nodes started, others refused",
+                 3: "INCOMPLETE: a node did not answer, it may have started"}
 LINK_STATE = {0: "connecting", 1: "setting up", 2: "ready"}
 CLOCK_STATE = {0: "not set", 1: "locking", 2: "locked", 3: "holding",
                4: "free-running"}
@@ -511,6 +516,12 @@ class Receiver(Link):
                           file=sys.stderr)
                     if self.addr == ADDR_RECEIVER:
                         continue
+                # A start-all's result, while collecting its answers.
+                if (addr == ADDR_RECEIVER and frame.id == R_EVT_START_RESULT
+                        and self.addr == ADDR_ALL):
+                    self.last_addr = addr
+                    yield frame
+                    continue
                 # To 0xFF, each node answers with its own addr.
                 if addr != self.addr and not (
                         self.addr == ADDR_ALL and addr != ADDR_RECEIVER):
@@ -525,26 +536,35 @@ class Receiver(Link):
             if data:
                 self.buf += data
 
-    def request_all(self, name: str, payload: bytes,
-                    nodes: set[int]) -> dict[int, Frame]:
+    def request_all(self, name: str, payload: bytes, nodes: set[int],
+                    want_result: bool = False
+                    ) -> tuple[dict[int, Frame], dict | None]:
         """Send once to every ready node (addr 0xFF, relay_protocol.md
         4.3) and collect one answer per node, keyed by node ID (0xFF: the
         receiver answered for all). Not retried: a start must not be sent
-        twice."""
+        twice. With want_result, also wait for the receiver's
+        R_START_RESULT of this request (REC_START_ALL, relay protocol 3);
+        None if none came."""
         cmd_id = CMD[name]
         node, self.addr = self.addr, ADDR_ALL
         self.seq = (self.seq + 1) & 0xFF
         got: dict[int, Frame] = {}
+        result = None
         try:
             self._write(build_request(cmd_id, self.seq, payload))
             for rsp in self.frames(self.timeout):
-                if rsp.id == cmd_id and rsp.seq == self.seq:
+                if self.last_addr == ADDR_RECEIVER:
+                    r = parse_start_result(rsp.payload)
+                    if r["req_seq"] == self.seq:
+                        result = r
+                elif rsp.id == cmd_id and rsp.seq == self.seq:
                     got[self.last_addr] = rsp
-                    if self.last_addr == ADDR_ALL or nodes <= set(got):
-                        break
+                answered = ADDR_ALL in got or nodes <= set(got)
+                if answered and (result is not None or not want_result):
+                    break
         finally:
             self.addr = node
-        return got
+        return got, result
 
     def receiver_request(self, name: str, payload: bytes = b"",
                          ok_only: bool = True) -> Frame:
@@ -571,6 +591,22 @@ def parse_node_state(p: bytes) -> dict:
             "sync_state": p[5] if len(p) >= 6 else None}
 
 
+def parse_start_result(p: bytes) -> dict:
+    """R_START_RESULT payload (relay_protocol.md 5.1, relay protocol 3)."""
+    seq, sid, at, outcome, count = struct.unpack_from("<BIqBB", p)
+    nodes = {p[15 + 2 * i]: p[16 + 2 * i] for i in range(count)}
+    return {"req_seq": seq, "session_id": sid, "start_at_us": at,
+            "outcome": outcome, "nodes": nodes}
+
+
+def describe_start_result(r: dict) -> str:
+    out = START_OUTCOME.get(r["outcome"], f"outcome {r['outcome']}")
+    per = ", ".join(f"node {n}: " + ("no answer" if s == 0xFF else
+                                     STATUS.get(s, str(s)))
+                    for n, s in sorted(r["nodes"].items()))
+    return f"{out}" + (f" ({per})" if per else "")
+
+
 def receiver_status(rx: Receiver) -> dict:
     """R_GET_STATUS, decoded."""
     p = rx.receiver_request("R_GET_STATUS").payload
@@ -595,8 +631,15 @@ def receiver_status(rx: Receiver) -> dict:
         nid, addr, atype = struct.unpack_from("<B6sB", p, off + 1 + 8 * i)
         dups.append({"node_id": nid,
                      "bt_addr": ":".join(f"{b:02X}" for b in addr[::-1])})
+    # Relay protocol 3 (R7): the last start-all, after the duplicates.
+    last = None
+    off += 1 + 8 * p[off]
+    if off < len(p) and p[off] > 0:
+        age_ms = struct.unpack_from("<I", p, off + 1)[0]
+        last = parse_start_result(p[off + 5:off + 1 + p[off]])
+        last["age_ms"] = age_ms
     return {"clock_state": clock, "scanning": bool(scanning),
-            "nodes": nodes, "duplicates": dups}
+            "nodes": nodes, "duplicates": dups, "last_start": last}
 
 
 def parse_scan_result(p: bytes) -> dict:
@@ -675,6 +718,10 @@ def cmd_receiver(rx: Link, args) -> None:
     for d in st["duplicates"]:
         print(f"Duplicate   node {d['node_id']} at {d['bt_addr']} (not "
               "connected)")
+    if st["last_start"] is not None:
+        ls = st["last_start"]
+        print(f"Last start  session {ls['session_id']}, "
+              f"{ls['age_ms'] / 1000:.0f} s ago: {describe_start_result(ls)}")
 
 
 # ---- Commands -----------------------------------------------------------
@@ -873,7 +920,8 @@ def start_all(rx: Link, args) -> None:
     flags = START_ALLOW_UNSYNCED if args.allow_unsynced else 0
     payload = (rec_start_payload(args.id, args.duration, args.name.encode(),
                                  flags) + struct.pack("<q", at))
-    got = rx.request_all("REC_START_ALL", payload, ready)
+    got, result = rx.request_all("REC_START_ALL", payload, ready,
+                                 want_result=True)
     if ADDR_ALL in got:
         s = got[ADDR_ALL].status
         raise SystemExit(f"REC_START_ALL: {STATUS.get(s, s)}")
@@ -897,6 +945,9 @@ def start_all(rx: Link, args) -> None:
     if any(r.status == 0x26 for r in got.values()):
         print("Not every node is locked to the receiver clock: none started "
               "(--allow-unsynced to start anyway).")
+    if result is not None:
+        print(f"Receiver: {describe_start_result(result)}")
+        failed = failed or result["outcome"] != 0
     if failed:
         raise SystemExit(1)
 

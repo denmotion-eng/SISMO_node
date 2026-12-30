@@ -1,10 +1,11 @@
 """Bench of receiver step R7 (scheduled REC_START_ALL) on one DK node, PC
 clock posing as GPS (test only).
 
-1. Receiver clock not set, node not locked: REC_START_ALL to 0xFF with a
-   future start -> NOT_ALL_SYNCED from the receiver, nothing started; with
-   allow_unsynced -> the node's own NOT_SYNCED.
-2. Receiver set from the PC clock; wait for the node's lock.
+1. Receiver clock not set: REC_START_ALL to 0xFF -> NO_CLOCK (a future
+   start, and a start now without allow_unsynced).
+2. Receiver set from the PC clock, node not locked yet: a future start ->
+   NOT_ALL_SYNCED; with allow_unsynced -> the node's own NOT_SYNCED. Then
+   wait for the node's lock.
 3. Refusals: start_at 100 ms ahead (receiver BAD_PARAM), 61 s ahead and
    session ID 0 (node BAD_PARAM). Nothing started.
 4. Cancel: start 5 s ahead, REC_STATUS waiting, REC_STOP before it: no
@@ -12,7 +13,8 @@ clock posing as GPS (test only).
 5. Scheduled start 2 s ahead for 5 s: waiting, then recording at start_at,
    closed by its duration; first block t0_us minus start_at under one
    sample period, session start_us = start_at.
-Prints CHECK lines (ok / FAIL).
+Each start-all must come with its R_START_RESULT (relay protocol 3): outcome
+0 for an accepted start, 1 for a refused one. Prints CHECK lines (ok / FAIL).
 """
 import argparse
 import struct
@@ -43,12 +45,21 @@ def start_all(b: Bench, sid: int, dur: int, at: int, flags: int = 0) -> dict:
     payload = (dl.rec_start_payload(sid, dur, b"r7", flags)
                + struct.pack("<q", at))
     t0 = time.perf_counter()
-    got = b.r.request_all("REC_START_ALL", payload, {NODE})
+    got, result = b.r.request_all("REC_START_ALL", payload, {NODE},
+                                  want_result=True)
     ms = (time.perf_counter() - t0) * 1000
     log(f"REC_START_ALL id {sid} at {at} ({(at - pc_us()) / 1e6:+.3f} s vs "
         f"PC): " + ", ".join(f"node {a}: {st_name(f.status)}"
                              for a, f in got.items())
-        + f" ({ms:.0f} ms)")
+        + f" ({ms:.0f} ms); result: "
+        + (dl.describe_start_result(result) if result else "none"))
+    f = got.get(NODE)
+    want = 0 if (f is not None and f.status == 0) else 1
+    check(f"R_START_RESULT outcome {want}",
+          result is not None and result["outcome"] == want
+          and result["session_id"] == sid
+          and result["nodes"].get(NODE) == (f.status if f else None),
+          dl.describe_start_result(result) if result else "none")
     return got
 
 
@@ -88,20 +99,34 @@ def main():
     base = max(sessions(b) or [0]) + 1
     log(f"session IDs from {base}")
 
-    # 1. Not locked.
+    # 1. Receiver clock not set.
     t = b.node_time()
     log(f"node sync_state {t['state']} before the clock is set")
     got = start_all(b, base, 0, pc_us() + 2_000_000)
+    check("no receiver clock, future start: NO_CLOCK",
+          status_of(got) == 0x27, st_name(status_of(got)))
+    got = start_all(b, base, 0, 0)
+    check("no receiver clock, start now: NO_CLOCK",
+          status_of(got) == 0x27, st_name(status_of(got)))
+    check("nothing started", rec_state(b) == 0)
+
+    # 2. Clock set, node not locked yet; then lock.
+    b.gps_on()
+    # A node may still hold a lock from an earlier receiver boot (up to
+    # 60 s without beacons): wait until it drops it.
+    end = time.monotonic() + 75.0
+    while b.node_time()["state"] == 2 and time.monotonic() < end:
+        feed(b, 2.0)
+    t = b.node_time()
+    log(f"node sync_state {t['state']} after the clock is set")
+    got = start_all(b, base, 0, rx_utc(b) + 2_000_000)
     check("not locked: NOT_ALL_SYNCED", status_of(got) == 0x26,
           st_name(status_of(got)))
-    got = start_all(b, base, 0, pc_us() + 2_000_000,
+    got = start_all(b, base, 0, rx_utc(b) + 2_000_000,
                     dl.START_ALLOW_UNSYNCED)
     check("not locked, allow_unsynced, future start: node NOT_SYNCED",
           status_of(got) == dl.ST_NOT_SYNCED, st_name(status_of(got)))
     check("nothing started", rec_state(b) == 0)
-
-    # 2. Lock.
-    b.gps_on()
     t = b.run(args.lock_timeout, until_state=2)
     if t is None:
         raise SystemExit("node did not lock")
