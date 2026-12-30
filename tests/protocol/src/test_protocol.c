@@ -56,9 +56,12 @@ static void fake_sampling_stop(void *ctx)
     g_sampling_stops++;
 }
 
-static void fake_beacon(void *ctx, int64_t t, uint32_t seq)
+static proto_beacon_t g_beacon;   /* last beacon the hook got */
+
+static void fake_beacon(void *ctx, const proto_beacon_t *b)
 {
-    ARG_UNUSED(ctx); ARG_UNUSED(t); ARG_UNUSED(seq);
+    ARG_UNUSED(ctx);
+    g_beacon = *b;
     g_beacons++;
 }
 
@@ -349,13 +352,39 @@ ZTEST(protocol, test_get_version)
 
 ZTEST(protocol, test_sync_beacon_not_answered)
 {
-    uint8_t p[12] = { 0 };
+    uint8_t p[PROTO_BEACON_LEN] = { 0 };
 
+    le_put_i64(&p[0], 1798570762227387LL);
+    le_put_u32(&p[8], 0x11223344UL);
+    le_put_u16(&p[12], 0xABCDU);
+    p[14] = 7U;
+    p[15] = PROTO_BEACON_SOURCE_GPS;
+    le_put_u32(&p[16], 0xA44F79F5UL);
     g_seq++;
     zassert_false(xfer_raw(PROTO_TRANSPORT_BLE, BLE_MAX,
                            PROTO_CMD_SYNC_BEACON, g_seq, p, sizeof(p)),
                   "no response");
     zassert_equal(g_beacons, 1U, "hook called");
+    zassert_equal(g_beacon.central_us, 1798570762227387LL, "time");
+    zassert_equal(g_beacon.seq, 0x11223344UL, "seq");
+    zassert_equal(g_beacon.event_counter, 0xABCDU, "event");
+    zassert_equal(g_beacon.epoch, 7U, "epoch");
+    zassert_equal(g_beacon.flags, PROTO_BEACON_SOURCE_GPS, "flags");
+    zassert_equal(g_beacon.boot_id, 0xA44F79F5UL, "boot_id");
+}
+
+/* The 12-byte form of protocol 1 (and any other length) is ignored. */
+ZTEST(protocol, test_sync_beacon_old_form_ignored)
+{
+    uint8_t p[PROTO_BEACON_LEN + 1U] = { 0 };
+
+    g_seq++;
+    zassert_false(xfer_raw(PROTO_TRANSPORT_BLE, BLE_MAX,
+                           PROTO_CMD_SYNC_BEACON, g_seq, p, 12U), "");
+    g_seq++;
+    zassert_false(xfer_raw(PROTO_TRANSPORT_BLE, BLE_MAX,
+                           PROTO_CMD_SYNC_BEACON, g_seq, p, sizeof(p)), "");
+    zassert_equal(g_beacons, 0U, "hook not called");
 }
 
 /* ---- Recording --------------------------------------------------------- */
@@ -450,6 +479,39 @@ ZTEST(protocol, test_duration_and_sensor_failure)
         zassert_equal(cmd(PROTO_CMD_REC_START_ALL, p, sizeof(p)),
                       PROTO_ST_OK, "start all now");
     }
+}
+
+/* Protocol 2 (step 9b): u8 start_flags after name; the old forms stay
+ * accepted, read as flags 0. Unknown bits: BAD_PARAM. */
+ZTEST(protocol, test_start_flags)
+{
+    uint8_t p[29] = { 0 };
+
+    (void)memcpy(&p[8], "flags", 5U);
+    p[20] = PROTO_START_ALLOW_UNSYNCED;
+    zassert_equal(cmd(PROTO_CMD_REC_START, p, 21U), PROTO_ST_OK, "new form");
+    zassert_equal(g_ctx.start_flags, PROTO_START_ALLOW_UNSYNCED, "kept");
+    zassert_equal(cmd0(PROTO_CMD_REC_STOP), PROTO_ST_OK, "");
+
+    zassert_equal(cmd(PROTO_CMD_REC_START, p, 20U), PROTO_ST_OK, "old form");
+    zassert_equal(g_ctx.start_flags, 0U, "old form reads as 0");
+    zassert_equal(cmd0(PROTO_CMD_REC_STOP), PROTO_ST_OK, "");
+
+    p[20] = 0x02U;
+    zassert_equal(cmd(PROTO_CMD_REC_START, p, 21U), PROTO_ST_BAD_PARAM,
+                  "unknown bit");
+    zassert_false(g_store.recording, "nothing started");
+    zassert_equal(cmd(PROTO_CMD_REC_START, p, 22U), PROTO_ST_BAD_LENGTH, "");
+
+    /* REC_START_ALL: start_at_us after the flags, at offset 21. */
+    p[20] = PROTO_START_ALLOW_UNSYNCED;
+    le_put_i64(&p[21], 123456789LL);
+    zassert_equal(cmd(PROTO_CMD_REC_START_ALL, p, 29U), PROTO_ST_NOT_SYNCED,
+                  "future start needs sync, flag or not");
+    le_put_i64(&p[21], 0);
+    zassert_equal(cmd(PROTO_CMD_REC_START_ALL, p, 29U), PROTO_ST_OK,
+                  "start all now, new form");
+    zassert_equal(g_ctx.start_flags, PROTO_START_ALLOW_UNSYNCED, "");
 }
 
 /* A timed session stopped outside the protocol (the firmware's recorder

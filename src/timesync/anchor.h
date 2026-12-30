@@ -39,9 +39,13 @@ uint64_t anchor_ctrl_time_us(void);
 bool anchor_to_local(uint64_t ctrl_us, int64_t *local_us);
 
 /**
- * @brief  The latest anchor point of the link.
- * @return true and the values set; false if none was reported yet.
+ * @brief  The anchor time (controller clock, us) of a recent connection
+ *         event of the link (anchor_ring.h). Any thread.
+ * @return false if that event is not among the recent ones.
  */
-bool anchor_last(uint16_t *event_counter, uint64_t *anchor_us);
+bool anchor_find(uint16_t event_counter, uint64_t *anchor_us);
+
+/** Forget the anchors (the link closed; the next one counts from 0). */
+void anchor_forget(void);
 
 #endif /* ANCHOR_H */

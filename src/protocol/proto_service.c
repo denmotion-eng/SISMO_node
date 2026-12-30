@@ -38,6 +38,7 @@
 #include <app_version.h>
 
 
+#include "anchor.h"
 #include "ble_transport.h"
 #include "preview.h"
 #include "proto_frame.h"
@@ -134,6 +135,41 @@ static int64_t prv_now_us(void *ctx, bool *synced)
 {
     (void)ctx;
     return timebase_from_local(sampling_local_us(), synced);
+}
+
+/*
+ * SYNC_BEACON (step 9b, method D): find this link's own anchor of the
+ * beacon's event and map it onto the sample clock, giving the pair (node
+ * local time, receiver time) of one instant. Step 9c fits the pairs; until
+ * then they are counted and, with the debug log, logged.
+ */
+static uint32_t s_beacons;
+static uint32_t s_beacons_unmatched;
+
+static void prv_sync_beacon(void *ctx, const proto_beacon_t *b)
+{
+    uint64_t anchor_us = 0U;
+    int64_t  t_node    = 0;
+    bool     paired;
+
+    (void)ctx;
+    paired = anchor_find(b->event_counter, &anchor_us) &&
+             anchor_to_local(anchor_us, &t_node);
+    s_beacons++;
+    if (!paired)
+    {
+        s_beacons_unmatched++;
+    }
+    if (IS_ENABLED(CONFIG_SISMO_ANCHOR_SPIKE_LOG))
+    {
+        LOG_INF("BCN seq %u ev %u central %lld node %lld age %lld epoch %u "
+                "flags 0x%02x boot 0x%08x unmatched %u",
+                (unsigned int)b->seq, (unsigned int)b->event_counter,
+                (long long)b->central_us, (long long)t_node,
+                paired ? (long long)(sampling_local_us() - t_node) : -1LL,
+                (unsigned int)b->epoch, (unsigned int)b->flags,
+                (unsigned int)b->boot_id, (unsigned int)s_beacons_unmatched);
+    }
 }
 
 static int32_t prv_sampling_start(void *ctx, uint16_t rate_hz, uint8_t range)
@@ -589,7 +625,8 @@ int32_t proto_service_start(void)
     ops.config_save      = prv_config_save;
     ops.get_time         = prv_get_time;
     ops.reboot           = prv_reboot;
-    /* sync_beacon: step 9. enter_dfu: step 10 (answers UNSUPPORTED). */
+    ops.sync_beacon      = prv_sync_beacon;
+    /* enter_dfu: step 10 (answers UNSUPPORTED). */
 
     k_work_init_delayable(&s_reboot_work, prv_reboot_handler);
     proto_cobs_rx_init(&s_cobs, s_rx_enc, sizeof(s_rx_enc));

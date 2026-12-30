@@ -1,6 +1,9 @@
 # Command protocol (v1)
 
 Status: **approved v1** (plan step 2, approved by Denis 2026-12-19). Implementation starts in step 3.
+**`protocol_version` 2** (step 9b, 2026-12-29, changes decided by Denis 2026-12-28 and 2026-12-29,
+handoff §11): `SYNC_BEACON` in 20 bytes (section 5.5), `start_flags` in `REC_START` and
+`REC_START_ALL` (section 5.2). Frames and every other command are unchanged.
 Decisions marked **P-n** were accepted as proposed and are listed at the end. Block and session
 formats are in [log_format.md](log_format.md).
 
@@ -149,7 +152,7 @@ Measured on the DK with a Windows 11 PC (MediaTek adapter, `tools/sismo_dl.py
 | 0x0B | `UNSUPPORTED` | Not available on this hardware (battery before a gauge exists) |
 | 0x0C | `BAD_CONFIRM` | Erase-all confirmation wrong or expired |
 | 0x0D | `BUSY` | Another long operation is running (download, erase) |
-| 0x0E | `NOT_SYNCED` | Needs a synced clock (Start all with a start time) |
+| 0x0E | `NOT_SYNCED` | Needs a synced clock (Start all with a start time; from step 9c also a start while not locked without `allow_unsynced`) |
 | 0x0F | `INTERNAL` | Anything else; details in the node log |
 
 ## 5. Commands
@@ -202,7 +205,7 @@ Response:
 | u8 | `major` | |
 | u8 | `minor` | |
 | u8 | `patch` | |
-| u8 | `protocol_version` | 1 |
+| u8 | `protocol_version` | 2 (step 9b: 20-byte `SYNC_BEACON`, `start_flags`); 1 before |
 | char[8] | `extra` | e.g. `dev` |
 | char[8] | `git_hash` | |
 | u16 | `max_frame_len` | For the transport that asked |
@@ -250,18 +253,30 @@ Request:
 | u32 | `session_id` | 0 = node picks highest + 1 |
 | u32 | `duration_s` | 0 = until Stop |
 | char[12] | `name` | Optional |
+| u8 | `start_flags` | Protocol 2. Bit 0 `allow_unsynced`: start even if the node is not locked to the receiver clock. Other bits 0 (`BAD_PARAM` otherwise) |
+
+- The protocol 1 form (20 bytes, no `start_flags`) is still accepted and read
+  as `start_flags` 0.
+- From step 9c: a node that is not locked answers `NOT_SYNCED` and starts
+  nothing, unless bit 0 is set. The host warns ("not locked to the receiver
+  clock") and asks the user, then sends again with bit 0. A session started
+  unsynced keeps local time to its end (`TIME_SYNCED` clear in every block);
+  one started synced keeps receiver time to its end (handoff §11).
 
 Response: u32 `session_id`, u32 `first_block`.
 
-Possible errors: `RECORDING`, `EXISTS`, `FLASH_FULL`, `SENSOR_ERROR`, `BUSY`.
+Possible errors: `RECORDING`, `EXISTS`, `FLASH_FULL`, `SENSOR_ERROR`, `BUSY`,
+`BAD_PARAM`, `NOT_SYNCED`.
 
-**`REC_START_ALL` (0x21)**: the same request as `REC_START`, followed by i64
-`start_at_us`.
+**`REC_START_ALL` (0x21)**: the same request as `REC_START` (with or without
+`start_flags`), followed by i64 `start_at_us` (29 bytes, or 28 in the
+protocol 1 form).
 - `start_at_us` = 0 means start now.
 - Otherwise the node starts when its synced clock reaches that time, so the 4
   nodes start on the same sample period. That needs a synced clock, else
-  `NOT_SYNCED`. Until time sync exists (plan step 9) a synced node answers
-  `UNSUPPORTED` to a future start time.
+  `NOT_SYNCED`, whatever `start_flags` says. Until the scheduled start is
+  built (step R7 with node step 9) a synced node answers `UNSUPPORTED` to a
+  future start time.
 - The ZUBoard sends it to each node over its own connection, with the same
   ID and start time (**P-1**).
 
@@ -421,11 +436,29 @@ log. Rate and range changes are refused while recording (`RECORDING`).
 
 ### 5.5 Sync
 
-**`SYNC_BEACON` (0x50)**: request i64 `central_time_us`, u32 `beacon_seq`.
-- **No response**, to save airtime.
-- Over GATT this only sets the clock coarsely (millisecond jitter). The
-  fine sync to a few µs is the radio-timer beacon of step 9, outside this
-  protocol (**P-2**).
+**`SYNC_BEACON` (0x50)**, sent by the receiver to each node once a second
+(protocol 2, sync method D, RD-4 amendment of 2026-12-29). It says "event
+`event_counter` of this link was at receiver time `central_time_us`": both
+radios see a connection event's anchor point at the same instant and number
+the events the same way, so how long the beacon takes to arrive does not
+matter. The node finds its own anchor time of that event (a ring of the last
+few seconds) and gets an exact pair (node time, receiver time).
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| i64 | `central_time_us` | Receiver UTC (µs since 1970) at the anchor of event `event_counter` |
+| u32 | `beacon_seq` | Counts per link from 0 |
+| u16 | `event_counter` | The connection event of this link the time is for |
+| u8 | `epoch` | Steps of the receiver clock; a new value means "drop your sync and acquire again" |
+| u8 | `flags` | Bit 0 time source GPS (else host clock); bit 1 receiver holding; bit 7 queue-time stamp (method B, `event_counter` unused). Bits 0–1 for the node log only |
+| u32 | `boot_id` | Random, drawn by the receiver at each boot: names the receiver clock |
+
+- **No response** (**P-6**), to save airtime.
+- The protocol 1 form (12 bytes: `central_time_us`, `beacon_seq`) and any
+  other length are ignored.
+- What the node does with the pairs (acquire, lock, track, holdover, `epoch`
+  and `boot_id` rules) is node step 9c (handoff §11; SISMO_receiver
+  `docs/timesync.md` §5).
 
 **`GET_TIME` (0x51)**: request empty.
 

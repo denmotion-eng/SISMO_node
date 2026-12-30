@@ -762,11 +762,60 @@ def cmd_status(node: Node, args) -> None:
         print(f"{k:15} {v}")
 
 
+START_ALLOW_UNSYNCED = 0x01   # REC_START start_flags bit 0 (protocol 2)
+ST_BAD_LENGTH = 0x02
+ST_NOT_SYNCED = 0x0E
+
+
+def rec_start_payload(sid: int, duration: int, name: bytes,
+                      flags: int | None) -> bytes:
+    """REC_START request: protocol 2 with start_flags, or the protocol 1
+    form (flags None)."""
+    name = name[:12].ljust(12, b"\x00")
+    if flags is None:
+        return struct.pack("<II12s", sid, duration, name)
+    return struct.pack("<II12sB", sid, duration, name, flags)
+
+
+def start_recording(node: Link, sid: int, duration: int, name: bytes,
+                    allow_unsynced: bool, confirm) -> tuple[int, int]:
+    """Start a session (protocol.md 5.2). A node that is not locked to the
+    receiver clock answers NOT_SYNCED unless allow_unsynced is set: then
+    confirm(message) asks the user, and on yes the request is sent again
+    with the flag. A protocol 1 node (BAD_LENGTH to the new form) gets the
+    old form. Returns (session_id, first_block)."""
+    flags = START_ALLOW_UNSYNCED if allow_unsynced else 0
+    rsp = node.request("REC_START", rec_start_payload(sid, duration, name,
+                                                      flags), ok_only=False)
+    if rsp.status == ST_BAD_LENGTH:
+        rsp = node.request("REC_START", rec_start_payload(
+            sid, duration, name, None), ok_only=False)
+    elif rsp.status == ST_NOT_SYNCED and not allow_unsynced:
+        if not confirm("The node is not locked to the receiver clock: this "
+                       "session would be timed in node time (us since boot), "
+                       "not on the shared clock. Record anyway?"):
+            raise SystemExit("Not started (use --allow-unsynced to skip "
+                             "this question)")
+        rsp = node.request("REC_START", rec_start_payload(
+            sid, duration, name, START_ALLOW_UNSYNCED), ok_only=False)
+    if rsp.status != 0:
+        raise ProtocolError(
+            f"REC_START: {STATUS.get(rsp.status, rsp.status)}")
+    return struct.unpack("<II", rsp.payload)
+
+
+def ask_yes_no(message: str) -> bool:
+    """Ask on the terminal; no terminal means no."""
+    if not sys.stdin.isatty():
+        print(message)
+        return False
+    return input(f"{message} [y/N] ").strip().lower() in ("y", "yes")
+
+
 def cmd_start(node: Node, args) -> None:
-    name = args.name.encode()[:12].ljust(12, b"\x00")
-    p = node.request("REC_START", struct.pack("<II12s", args.id,
-                                              args.duration, name)).payload
-    sid, first = struct.unpack("<II", p)
+    sid, first = start_recording(node, args.id, args.duration,
+                                 args.name.encode(), args.allow_unsynced,
+                                 ask_yes_no)
     print(f"Recording session {sid} from block {first}"
           + (f" for {args.duration} s" if args.duration else ""))
 
@@ -1403,6 +1452,9 @@ def main(argv: list[str] | None = None) -> None:
                    "until stop")
     p.add_argument("--name", default="", help="up to 12 bytes")
     p.add_argument("--id", type=int, default=0, help="session ID, 0 = next")
+    p.add_argument("--allow-unsynced", action="store_true",
+                   help="start even if the node is not locked to the "
+                   "receiver clock, without asking")
     sub.add_parser("stop", help="stop the recording")
     p = sub.add_parser("config", help="show or set rate, range, identity")
     p.add_argument("--rate", type=int, choices=[1600, 3200])

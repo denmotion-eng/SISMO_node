@@ -290,3 +290,55 @@ def test_receiver_node_state_5_and_6_bytes():
     assert later["sync_state"] == 0xFF
     with pytest.raises(ValueError):
         s.parse_node_state(bytes([3, 1, 2, 0]))
+
+
+class StartLink(s.Link):
+    """Answers REC_START with a status chosen from the request it gets."""
+
+    def __init__(self, answer):
+        super().__init__(timeout=0.2, retries=1)
+        self.answer = answer      # payload -> status
+        self.sent = []
+        self.pending = []
+
+    def _write(self, frame):
+        cmd_id, seq = frame[2], frame[3]
+        payload = bytes(frame[4:-2])
+        self.sent.append(payload)
+        st = self.answer(payload)
+        body = struct.pack("<II", 9, 42) if st == 0 else b""
+        self.pending = [node_frame(cmd_id, seq, body, st)]
+
+    def frames(self, timeout):
+        while self.pending:
+            yield s.parse_frame(self.pending.pop(0))
+
+
+def test_start_new_form_and_flag():
+    link = StartLink(lambda p: 0)
+    assert s.start_recording(link, 0, 5, b"car", False, None) == (9, 42)
+    assert link.sent == [struct.pack("<II12sB", 0, 5, b"car".ljust(12, b"\0"), 0)]
+    link = StartLink(lambda p: 0)
+    s.start_recording(link, 0, 0, b"", True, None)
+    assert link.sent[0][20] == s.START_ALLOW_UNSYNCED
+
+
+def test_start_not_synced_asks_then_resends():
+    def answer(p):
+        return 0 if p[20] & s.START_ALLOW_UNSYNCED else s.ST_NOT_SYNCED
+    asked = []
+    link = StartLink(answer)
+    assert s.start_recording(link, 0, 0, b"", False,
+                             lambda m: asked.append(m) or True) == (9, 42)
+    assert len(asked) == 1 and len(link.sent) == 2
+    assert link.sent[1][20] == s.START_ALLOW_UNSYNCED
+    link = StartLink(answer)
+    with pytest.raises(SystemExit):
+        s.start_recording(link, 0, 0, b"", False, lambda m: False)
+    assert len(link.sent) == 1
+
+
+def test_start_protocol_1_node_gets_old_form():
+    link = StartLink(lambda p: 0 if len(p) == 20 else s.ST_BAD_LENGTH)
+    assert s.start_recording(link, 0, 0, b"", False, None) == (9, 42)
+    assert [len(p) for p in link.sent] == [21, 20]

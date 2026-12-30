@@ -287,6 +287,7 @@ static void prv_disconnected(struct bt_conn *conn, uint8_t reason)
     atomic_set(&s_subscribed, 0);
     (void)atomic_inc(&s_gen);
     s_fast = false;   /* a new connection starts at the normal interval */
+    anchor_forget();  /* the next link counts its events from 0 */
     k_sem_give(&s_tx_sem);
     LOG_INF("disconnected (reason 0x%02x)", reason);
 }

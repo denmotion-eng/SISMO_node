@@ -223,6 +223,18 @@ SISMO_node/
       LFXO, moving +34 ppb over the 15 min (warming); 20 s after boot it was −13.3 ppm, so a
       node's tie settles within about a minute of power-up. One straight line over the whole run
       is off by 1.58 µs rms, hence the rolling fit.
+    - **Pair result (step 9b, 2026-12-30): every beacon becomes a pair.** The node keeps its
+      last 256 anchors (`src/timesync/anchor_ring.c`, host-tested; 7.7 s at 30 ms, cleared on
+      disconnect), finds the beacon's `event_counter` there and maps that anchor onto the sample
+      clock: the pair (node local µs, receiver `central_time_us`). `SYNC_BEACON` is read in the
+      20-byte form only; `REC_START`/`REC_START_ALL` take `start_flags` (stored, not yet
+      enforced: 9c); `protocol_version` 2. Bench: DK node 1, XIAO receiver (`91a66ac`) locked on
+      the PC clock as GPS, about 5 min: 285 beacons, `beacon_seq` 0–284 with no gap, 0 unmatched;
+      delivery 30.7–61 ms after the anchor (median 31 ms), which method D makes irrelevant.
+      Receiver minus node is a straight line at 32.7 ppm: residual 2.04 µs rms, worst 6.75 µs; a
+      16-pair fit predicts the next beacon to 1.54 µs rms, worst 4.5 µs. The extra µs over the
+      spike come mostly from the receiver's own loop steering its rate in track (−2.1 to
+      −0.3 ppm), the same for every node. Build (normal): app flash 373,460 B, RAM 307,168 B.
     - **Fallback kept:** B stays possible. `SYNC_BEACON` flags bit 7 marks a queue-time (B)
       beacon.
   - **Node clock starting values (TS-3), approved by Denis 2026-12-29:** acquire after 3 beacons

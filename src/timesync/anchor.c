@@ -39,6 +39,7 @@
 #include <nrfx_rtc.h>
 
 #include "anchor.h"
+#include "anchor_ring.h"
 #include "sampling.h"
 #include "tie_fit.h"
 #include "ts_capture.h"
@@ -64,9 +65,7 @@ static volatile uint32_t s_rtc_wraps;
 static bool              s_rtc_ok;
 
 static struct k_spinlock s_lock;
-static bool              s_valid;       /* under s_lock */
-static uint16_t          s_counter;     /* under s_lock */
-static uint64_t          s_anchor_us;   /* under s_lock */
+static anchor_ring_t     s_ring;        /* under s_lock: recent anchors */
 static tie_fit_t         s_tie_pub;     /* under s_lock: readers' copy */
 
 /* Tie work (system workqueue only). */
@@ -262,9 +261,7 @@ static bool prv_on_vs_evt(struct net_buf_simple *buf)
     now_us = anchor_ctrl_time_us();
 
     key = k_spin_lock(&s_lock);
-    s_valid     = true;
-    s_counter   = evt->event_counter;
-    s_anchor_us = evt->anchor_point_us;
+    anchor_ring_add(&s_ring, evt->event_counter, evt->anchor_point_us);
     k_spin_unlock(&s_lock, key);
 
     if (IS_ENABLED(CONFIG_SISMO_ANCHOR_SPIKE_LOG) &&
@@ -306,22 +303,22 @@ int32_t anchor_init(void)
     return 0;
 }
 
-bool anchor_last(uint16_t *event_counter, uint64_t *anchor_us)
+bool anchor_find(uint16_t event_counter, uint64_t *anchor_us)
 {
     k_spinlock_key_t key;
     bool             ok;
 
-    if ((event_counter == NULL) || (anchor_us == NULL))
-    {
-        return false;
-    }
     key = k_spin_lock(&s_lock);
-    ok  = s_valid;
-    if (ok)
-    {
-        *event_counter = s_counter;
-        *anchor_us     = s_anchor_us;
-    }
+    ok  = anchor_ring_find(&s_ring, event_counter, anchor_us);
     k_spin_unlock(&s_lock, key);
     return ok;
+}
+
+void anchor_forget(void)
+{
+    k_spinlock_key_t key;
+
+    key = k_spin_lock(&s_lock);
+    anchor_ring_init(&s_ring);
+    k_spin_unlock(&s_lock, key);
 }

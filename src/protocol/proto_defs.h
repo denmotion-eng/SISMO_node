@@ -6,7 +6,19 @@
 #ifndef PROTO_DEFS_H
 #define PROTO_DEFS_H
 
-#define PROTO_VERSION              (1U)
+/* 2 (step 9b): SYNC_BEACON in 20 bytes only, REC_START and REC_START_ALL
+ * with start_flags (docs/protocol.md 5.2 and 5.5). */
+#define PROTO_VERSION              (2U)
+
+/* SYNC_BEACON payload (20 bytes, step 9b). */
+#define PROTO_BEACON_LEN           (20U)
+#define PROTO_BEACON_SOURCE_GPS    (0x01U)
+#define PROTO_BEACON_HOLDING       (0x02U)
+#define PROTO_BEACON_QUEUE_TIME    (0x80U)
+
+/* REC_START and REC_START_ALL start_flags (step 9b). */
+#define PROTO_START_ALLOW_UNSYNCED (0x01U)
+#define PROTO_START_FLAGS_KNOWN    (PROTO_START_ALLOW_UNSYNCED)
 
 /* ---- Command IDs ------------------------------------------------------- */
 

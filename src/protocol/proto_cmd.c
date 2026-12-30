@@ -189,10 +189,27 @@ static uint8_t prv_rec_start(proto_ctx_t *ctx, const proto_frame_t *req,
     int64_t              start_at;
     bool                 synced;
     log_status_t         rc;
+    uint8_t              flags = 0U;
+    uint16_t             at_ofs;
 
-    if (req->payload_len != (all ? 28U : 20U))
+    /* Old form (protocol 1): no start_flags, read as 0. New form: u8
+     * start_flags after name, then start_at_us (step 9b). */
+    if (req->payload_len == (all ? 29U : 21U))
+    {
+        flags  = p[20];
+        at_ofs = 21U;
+    }
+    else if (req->payload_len == (all ? 28U : 20U))
+    {
+        at_ofs = 20U;
+    }
+    else
     {
         return PROTO_ST_BAD_LENGTH;
+    }
+    if ((flags & (uint8_t)~PROTO_START_FLAGS_KNOWN) != 0U)
+    {
+        return PROTO_ST_BAD_PARAM;
     }
     if (ctx->store->recording)
     {
@@ -213,7 +230,7 @@ static uint8_t prv_rec_start(proto_ctx_t *ctx, const proto_frame_t *req,
     start.start_us = prv_now_us(ctx, &synced);
     if (all)
     {
-        start_at = le_get_i64(&p[20]);
+        start_at = le_get_i64(&p[at_ofs]);
         if (start_at != 0)
         {
             /* Start at a future synced time: comes with time sync
@@ -222,6 +239,8 @@ static uint8_t prv_rec_start(proto_ctx_t *ctx, const proto_frame_t *req,
         }
     }
 
+    /* Kept for the lock check of step 9c (NOT_SYNCED unless allowed). */
+    ctx->start_flags  = flags;
     start.session_id  = le_get_u32(&p[0]);
     start.rate_hz     = ctx->cfg.rate_hz;
     start.range       = ctx->cfg.range;
@@ -907,10 +926,19 @@ bool proto_handle(proto_ctx_t *ctx, uint8_t transport, size_t max_frame,
 
     if (req.id == PROTO_CMD_SYNC_BEACON)
     {
-        if ((req.payload_len == 12U) && (ctx->ops.sync_beacon != NULL))
+        /* 20-byte form only (protocol 2); the 12-byte form is ignored. */
+        if ((req.payload_len == PROTO_BEACON_LEN) &&
+            (ctx->ops.sync_beacon != NULL))
         {
-            ctx->ops.sync_beacon(ctx->ops.ctx, le_get_i64(&req.payload[0]),
-                                 le_get_u32(&req.payload[8]));
+            proto_beacon_t b;
+
+            b.central_us    = le_get_i64(&req.payload[0]);
+            b.seq           = le_get_u32(&req.payload[8]);
+            b.event_counter = le_get_u16(&req.payload[12]);
+            b.epoch         = req.payload[14];
+            b.flags         = req.payload[15];
+            b.boot_id       = le_get_u32(&req.payload[16]);
+            ctx->ops.sync_beacon(ctx->ops.ctx, &b);
         }
         return false;  /* never answered */
     }

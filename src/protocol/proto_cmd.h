@@ -88,6 +88,18 @@ typedef struct
     char    git_hash[8];
 } proto_version_t;
 
+/** A SYNC_BEACON (20-byte form, docs/protocol.md 5.5): "event event_counter
+ *  of this link was at receiver time central_us". */
+typedef struct
+{
+    int64_t  central_us;
+    uint32_t seq;
+    uint16_t event_counter;
+    uint8_t  epoch;
+    uint8_t  flags;
+    uint32_t boot_id;
+} proto_beacon_t;
+
 /** Hardware and system hooks. uptime_ms and random32 are required. */
 typedef struct
 {
@@ -100,7 +112,7 @@ typedef struct
     int32_t  (*read_environment)(void *ctx, proto_env_t *env);
     int32_t  (*self_test)(void *ctx, proto_selftest_t *res);
     int32_t  (*config_save)(void *ctx, const proto_config_t *cfg);
-    void     (*sync_beacon)(void *ctx, int64_t central_us, uint32_t seq);
+    void     (*sync_beacon)(void *ctx, const proto_beacon_t *b);
     int32_t  (*get_time)(void *ctx, proto_time_t *t);
     void     (*reboot)(void *ctx);     /**< Must defer ~100 ms        */
     void     (*enter_dfu)(void *ctx);
@@ -146,6 +158,8 @@ typedef struct
 
     bool             stop_at_valid;
     uint32_t         stop_at_ms;
+
+    uint8_t          start_flags;   /**< Of the last REC_START(_ALL)    */
 
     proto_cache_t    cache[PROTO_TRANSPORT_COUNT];
     proto_bulk_t     bulk;
