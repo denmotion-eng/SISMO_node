@@ -84,6 +84,9 @@ def main():
     ap.add_argument("--track", type=float, default=30.0, help="minutes")
     ap.add_argument("--hold", type=float, default=5.0, help="minutes")
     ap.add_argument("--downloads", type=int, default=5)
+    ap.add_argument("--free-hold", action="store_true",
+                    help="no GPS samples during holdover: the receiver free-runs "
+                         "on its crystal, so the error is the node's own drift")
     a = ap.parse_args()
     b = Bench()
     if not b.tick(30, until=b.ready):
@@ -104,6 +107,33 @@ def main():
     phase("track", t1, t2)
     log(f"track done ({a.track:.0f} min)")
 
+    if a.downloads > 0:
+        download_phase(b, a)
+
+    b.r.addr = dl.ADDR_RECEIVER
+    b.r.receiver_request("R_SET_NODES", bytes([1, 2]))
+    log("node 1 off the list: beacons stop"
+        + (", GPS samples stop: receiver free-running" if a.free_hold else ""))
+    t5 = pc_us()
+    if a.free_hold:
+        end = time.monotonic() + a.hold * 60.0
+        while time.monotonic() < end:
+            time.sleep(1.0)
+    else:
+        b.tick(a.hold * 60.0)
+    t6 = pc_us()
+    phase("holdover", t5, t6)
+    b.r.receiver_request("R_SET_NODES", bytes([0]))
+    log("list emptied: node 1 may connect again")
+    ok = b.tick(300, until=lambda: b.ready() and b.node_state() == 2)
+    log("node locked again" if ok else "node did not lock again")
+    b.tick(60.0)
+    t7 = pc_us()
+    phase("relock", t6, t7)
+    b.r.close()
+
+
+def download_phase(b, a):
     f = b.node("REC_START", dl.rec_start_payload(0, 60, b"9d-wire", 0))
     sid = struct.unpack("<I", f.payload[:4])[0] if f.status == 0 else None
     log(f"REC_START: {dl.STATUS.get(f.status, f.status)}, session {sid}")
@@ -118,22 +148,6 @@ def main():
         b.set_time(1)
     t4 = pc_us()
     phase("download", t3, t4)
-
-    b.r.addr = dl.ADDR_RECEIVER
-    b.r.receiver_request("R_SET_NODES", bytes([1, 2]))
-    log("node 1 off the list: beacons stop")
-    t5 = pc_us()
-    b.tick(a.hold * 60.0)
-    t6 = pc_us()
-    phase("holdover", t5, t6)
-    b.r.receiver_request("R_SET_NODES", bytes([0]))
-    log("list emptied: node 1 may connect again")
-    ok = b.tick(300, until=lambda: b.ready() and b.node_state() == 2)
-    log("node locked again" if ok else "node did not lock again")
-    b.tick(60.0)
-    t7 = pc_us()
-    phase("relock", t6, t7)
-    b.r.close()
 
 
 if __name__ == "__main__":

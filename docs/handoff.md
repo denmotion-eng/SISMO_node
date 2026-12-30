@@ -277,8 +277,14 @@ SISMO_node/
       receiver was still steered by the PC clock (it moved up to about 145 µs from its own
       starting rate in that time); relocked 18 s after reconnecting. No edge lost. About 100
       times under the RD-4 target (about 1 ms between nodes). Details: SISMO_receiver
-      `docs/timesync.md` §8. Still to measure: the node's own holdover drift with the receiver
-      free-running too, and crystal drift over hours. Build (pulse image): app flash 378,608 B.
+      `docs/timesync.md` §8. Build (pulse image): app flash 378,608 B.
+      **Node holdover drift, both crystals free (same day):** no beacons and no GPS samples
+      (`bench_9d.py --free-hold`): 9 µs after 5 min, 23 µs after 10 min, a straight line at
+      0.040 ppm (the node's held rate error) with 0.84 µs scatter; the crystals' relative rate
+      moved 0.028 ppm in 10 min. So the 56.5 µs above came mostly from the receiver's own
+      steering. About 1 µs at the 60 s "locked" timeout and 9 µs at the 5 min `SYNC_DEGRADED`
+      limit, about 25 times better than the 1 ppm assumed; the limits stay until a long drift
+      run with temperature changes (the car). Still to measure: crystal drift over hours.
     - **Fallback kept:** B stays possible. `SYNC_BEACON` flags bit 7 marks a queue-time (B)
       beacon.
   - **Node clock starting values (TS-3), approved by Denis 2026-12-29:** acquire after 3 beacons

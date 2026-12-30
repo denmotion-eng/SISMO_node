@@ -22,6 +22,7 @@ uv run --with pyserial --with numpy --with bleak python bench_9d.py --track 30 -
 | `bench_9d.py` | 9d (TS-6) | Wire measurement: lock, track, downloads, holdover (node off the receiver's list), relock; prints `PHASE name t0 t1` lines (PC UTC µs) |
 | `wire_check.py RX_LOG NODE_LOG BENCH_OUT` | 9d (TS-6) | Pairs the `PULSE` lines of both logs (node UTC minus receiver UTC of each edge) and gives mean, rms and worst per phase |
 | `rx_rate.py RX_LOG T0 T1` | 9d (TS-6) | The receiver clock's own wander between two PC UTC times, from its `PULSE` lines |
+| `hold_fit.py RX_LOG NODE_LOG T0 T1` | 9d (TS-6) | Holdover drift: error against the time since the last beacon, line and quadratic fit; use with `bench_9d.py --free-hold` (receiver free-running) |
 
 The wire measurement needs both bench images: SISMO_receiver and SISMO_node built with
 `pulse.conf`, XIAO D0 wired to the DK's Arduino D3, plus GND. The node log lines `TIE`, `BCN`
