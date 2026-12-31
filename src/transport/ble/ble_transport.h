@@ -86,6 +86,14 @@ void ble_transport_set_fast(bool fast);
 /** New node ID: the advertised name follows when advertising restarts. */
 void ble_transport_set_node_id(uint8_t node_id);
 
+/** Restart advertising if not connected: the pairing window or the bonds
+ *  changed (step 10a). */
+void ble_transport_adv_refresh(void);
+
+/** Security of the link now: PROTO_LINK_NONE (or no link), _ENCRYPTED or
+ *  _BONDED (BOND_LIST, step 10a). */
+uint8_t ble_transport_link_security(void);
+
 #ifdef __cplusplus
 }
 #endif

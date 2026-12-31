@@ -4,6 +4,7 @@
  *          of the block log (in-memory NOR fake).
  */
 
+#include <errno.h>
 #include <string.h>
 
 #include <zephyr/ztest.h>
@@ -110,6 +111,57 @@ static void fake_beacon(void *ctx, const proto_beacon_t *b)
     g_beacons++;
 }
 
+/* Security hooks (step 10a): a bond table the tests fill. */
+static proto_bonds_t g_bonds;
+static uint16_t      g_window_asked;   /* last pair_open window_s        */
+static uint32_t      g_pair_opens;
+static uint8_t       g_unpaired[PROTO_BT_ADDR_LEN];
+static uint32_t      g_unpairs;
+
+static int32_t fake_pair_open(void *ctx, uint16_t window_s, uint16_t *left)
+{
+    ARG_UNUSED(ctx);
+    g_window_asked = window_s;
+    g_pair_opens++;
+    g_bonds.window_s_left = window_s;
+    *left = window_s;
+    return 0;
+}
+
+static int32_t fake_bond_list(void *ctx, proto_bonds_t *bonds)
+{
+    ARG_UNUSED(ctx);
+    *bonds = g_bonds;
+    return 0;
+}
+
+static int32_t fake_unpair(void *ctx, const uint8_t *addr, uint8_t *left)
+{
+    uint8_t i;
+
+    ARG_UNUSED(ctx);
+    g_unpairs++;
+    (void)memcpy(g_unpaired, addr, PROTO_BT_ADDR_LEN);
+    if (addr[6] == PROTO_UNPAIR_ALL)
+    {
+        g_bonds.count = 0U;
+        *left = 0U;
+        return 0;
+    }
+    for (i = 0U; i < g_bonds.count; i++)
+    {
+        if (memcmp(g_bonds.addr[i], addr, PROTO_BT_ADDR_LEN) == 0)
+        {
+            g_bonds.count--;
+            (void)memmove(g_bonds.addr[i], g_bonds.addr[i + 1U],
+                          (size_t)(g_bonds.count - i) * PROTO_BT_ADDR_LEN);
+            *left = g_bonds.count;
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
 /* ---- Helpers ----------------------------------------------------------- */
 
 /* Send one request; true if the node answered (response in g_r). */
@@ -190,6 +242,9 @@ static void before(void *fixture)
     ops.clock_session  = fake_clock_session;
     ops.now_us         = fake_now_us;
     ops.set_start_at   = fake_set_start_at;
+    ops.pair_open      = fake_pair_open;
+    ops.bond_list      = fake_bond_list;
+    ops.unpair         = fake_unpair;
     proto_config_default(&cfg);
     zassert_equal(proto_init(&g_ctx, &g_store, &ops, &cfg, &ver), 0, "init");
 
@@ -207,6 +262,10 @@ static void before(void *fixture)
     g_clock_recording = false;
     g_now_us = 0;
     g_start_at = -1;
+    (void)memset(&g_bonds, 0, sizeof(g_bonds));
+    g_window_asked = 0U;
+    g_pair_opens = 0U;
+    g_unpairs = 0U;
 }
 
 ZTEST_SUITE(protocol, NULL, NULL, before, NULL, NULL);
@@ -1057,4 +1116,115 @@ ZTEST(protocol, test_bulk_stall_cancels)
     zassert_equal(g_r.payload[0], 0U, "idle");
     zassert_equal(cmd(PROTO_CMD_SESS_READ, p, 13U), PROTO_ST_OK,
                   "new download accepted");
+}
+
+
+/* ---- Security (step 10a, docs/security.md 4) --------------------------- */
+
+static uint8_t ble_cmd(uint8_t id, const uint8_t *payload, uint16_t len)
+{
+    g_seq++;
+    zassert_true(xfer_raw(PROTO_TRANSPORT_BLE, BLE_MAX, id, g_seq, payload,
+                          len), "answered");
+    return g_r.status;
+}
+
+ZTEST(protocol, test_pair_open_usb_only)
+{
+    uint8_t p[2];
+
+    le_put_u16(p, 120U);
+    zassert_equal(ble_cmd(PROTO_CMD_PAIR_OPEN, p, 2U), PROTO_ST_USB_ONLY,
+                  "never over BLE");
+    zassert_equal(g_pair_opens, 0U, "not opened");
+    zassert_equal(cmd(PROTO_CMD_PAIR_OPEN, p, 2U), PROTO_ST_OK, "USB");
+    zassert_equal(g_window_asked, 120U, "");
+    zassert_equal(g_r.payload_len, 2U, "");
+    zassert_equal(le_get_u16(g_r.payload), 120U, "seconds left");
+    le_put_u16(p, 0U);
+    zassert_equal(cmd(PROTO_CMD_PAIR_OPEN, p, 2U), PROTO_ST_OK, "0 closes");
+    zassert_equal(g_window_asked, 0U, "");
+    le_put_u16(p, PROTO_PAIR_WINDOW_MAX_S + 1U);
+    zassert_equal(cmd(PROTO_CMD_PAIR_OPEN, p, 2U), PROTO_ST_BAD_PARAM, "");
+    zassert_equal(cmd(PROTO_CMD_PAIR_OPEN, p, 1U), PROTO_ST_BAD_LENGTH, "");
+    zassert_equal(g_pair_opens, 2U, "refusals call nothing");
+}
+
+ZTEST(protocol, test_pair_open_retry_not_rerun)
+{
+    uint8_t p[2];
+
+    le_put_u16(p, 60U);
+    g_seq++;
+    zassert_true(xfer_raw(PROTO_TRANSPORT_USB, USB_MAX, PROTO_CMD_PAIR_OPEN,
+                          g_seq, p, 2U), "");
+    g_now_ms += 1000U;
+    zassert_true(xfer_raw(PROTO_TRANSPORT_USB, USB_MAX, PROTO_CMD_PAIR_OPEN,
+                          g_seq, p, 2U), "retry answered");
+    zassert_equal(g_r.status, PROTO_ST_OK, "");
+    zassert_equal(g_pair_opens, 1U, "the window is not opened again");
+}
+
+ZTEST(protocol, test_bond_list_any_transport)
+{
+    static const uint8_t a0[PROTO_BT_ADDR_LEN] = { 1, 2, 3, 4, 5, 0xC6, 1 };
+    static const uint8_t a1[PROTO_BT_ADDR_LEN] = { 9, 8, 7, 6, 5, 4, 0 };
+
+    zassert_equal(cmd0(PROTO_CMD_BOND_LIST), PROTO_ST_OK, "empty");
+    zassert_equal(g_r.payload_len, 5U, "");
+    zassert_equal(g_r.payload[0], 0U, "count");
+    zassert_equal(g_r.payload[1], PROTO_BONDS_MAX, "max");
+
+    g_bonds.count         = 2U;
+    g_bonds.window_s_left = 42U;
+    g_bonds.link_security = PROTO_LINK_BONDED;
+    (void)memcpy(g_bonds.addr[0], a0, sizeof(a0));
+    (void)memcpy(g_bonds.addr[1], a1, sizeof(a1));
+    zassert_equal(ble_cmd(PROTO_CMD_BOND_LIST, NULL, 0U), PROTO_ST_OK,
+                  "read-only: BLE too");
+    zassert_equal(g_r.payload_len, 5U + (2U * PROTO_BT_ADDR_LEN), "");
+    zassert_equal(g_r.payload[0], 2U, "");
+    zassert_equal(le_get_u16(&g_r.payload[2]), 42U, "window left");
+    zassert_equal(g_r.payload[4], PROTO_LINK_BONDED, "link security");
+    zassert_mem_equal(&g_r.payload[5], a0, sizeof(a0), "");
+    zassert_mem_equal(&g_r.payload[12], a1, sizeof(a1), "");
+    zassert_equal(cmd(PROTO_CMD_BOND_LIST, a0, 1U), PROTO_ST_BAD_LENGTH, "");
+}
+
+ZTEST(protocol, test_unpair)
+{
+    static const uint8_t a0[PROTO_BT_ADDR_LEN] = { 1, 2, 3, 4, 5, 0xC6, 1 };
+    static const uint8_t a1[PROTO_BT_ADDR_LEN] = { 9, 8, 7, 6, 5, 4, 0 };
+    uint8_t              all[PROTO_BT_ADDR_LEN] = { 0 };
+
+    g_bonds.count = 2U;
+    (void)memcpy(g_bonds.addr[0], a0, sizeof(a0));
+    (void)memcpy(g_bonds.addr[1], a1, sizeof(a1));
+    zassert_equal(ble_cmd(PROTO_CMD_UNPAIR, a0, PROTO_BT_ADDR_LEN),
+                  PROTO_ST_USB_ONLY, "never over BLE");
+    zassert_equal(g_unpairs, 0U, "");
+    zassert_equal(cmd(PROTO_CMD_UNPAIR, a0, PROTO_BT_ADDR_LEN), PROTO_ST_OK,
+                  "");
+    zassert_equal(g_r.payload[0], 1U, "bonds left");
+    zassert_equal(cmd(PROTO_CMD_UNPAIR, a0, PROTO_BT_ADDR_LEN),
+                  PROTO_ST_NOT_FOUND, "gone");
+    zassert_equal(cmd(PROTO_CMD_UNPAIR, a0, 6U), PROTO_ST_BAD_LENGTH, "");
+    all[6] = PROTO_UNPAIR_ALL;
+    zassert_equal(cmd(PROTO_CMD_UNPAIR, all, PROTO_BT_ADDR_LEN), PROTO_ST_OK,
+                  "every bond");
+    zassert_equal(g_r.payload[0], 0U, "");
+    zassert_equal(g_bonds.count, 0U, "");
+}
+
+ZTEST(protocol, test_security_without_hooks_is_unsupported)
+{
+    uint8_t p[PROTO_BT_ADDR_LEN] = { 0 };
+
+    g_ctx.ops.pair_open = NULL;
+    g_ctx.ops.bond_list = NULL;
+    g_ctx.ops.unpair    = NULL;
+    zassert_equal(cmd(PROTO_CMD_PAIR_OPEN, p, 2U), PROTO_ST_UNSUPPORTED, "");
+    zassert_equal(cmd0(PROTO_CMD_BOND_LIST), PROTO_ST_UNSUPPORTED, "");
+    zassert_equal(cmd(PROTO_CMD_UNPAIR, p, PROTO_BT_ADDR_LEN),
+                  PROTO_ST_UNSUPPORTED, "");
 }

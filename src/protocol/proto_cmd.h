@@ -100,6 +100,15 @@ typedef struct
     uint32_t boot_id;
 } proto_beacon_t;
 
+/** BLE bonds and pairing window (BOND_LIST, step 10a). */
+typedef struct
+{
+    uint8_t  count;
+    uint16_t window_s_left;   /**< 0: the pairing window is closed     */
+    uint8_t  link_security;   /**< PROTO_LINK_*                        */
+    uint8_t  addr[PROTO_BONDS_MAX][PROTO_BT_ADDR_LEN]; /**< u8[6], type */
+} proto_bonds_t;
+
 /** Hardware and system hooks. uptime_ms and random32 are required. */
 typedef struct
 {
@@ -119,6 +128,13 @@ typedef struct
     /** Before sampling_start: drop samples timed before start_at_us (log
      *  time base); 0 keeps every sample (step R7). */
     void     (*set_start_at)(void *ctx, int64_t start_at_us);
+    /** Pairing window (step 10a): open for window_s seconds, 0 closes;
+     *  *left gets the seconds left. */
+    int32_t  (*pair_open)(void *ctx, uint16_t window_s, uint16_t *left);
+    int32_t  (*bond_list)(void *ctx, proto_bonds_t *bonds);
+    /** Delete a bond (addr: u8[6] + type; type PROTO_UNPAIR_ALL = every
+     *  bond), disconnecting it. -ENOENT if unknown; *left: bonds left. */
+    int32_t  (*unpair)(void *ctx, const uint8_t *addr, uint8_t *left);
     void     (*reboot)(void *ctx);     /**< Must defer ~100 ms        */
     void     (*enter_dfu)(void *ctx);
     void     *ctx;

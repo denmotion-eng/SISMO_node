@@ -432,3 +432,25 @@ def test_parse_start_result_no_answer():
     r = s.parse_start_result(start_result(4, 9, -1, 3, [(1, 0), (2, 0xFF)]))
     assert (r["req_seq"], r["session_id"], r["start_at_us"]) == (4, 9, -1)
     assert "node 2: no answer" in s.describe_start_result(r)
+
+
+# ---- BLE bonds (protocol 3, step 10a) -------------------------------------
+
+
+def test_bt_addr_round_trip():
+    raw = s.parse_bt_addr("C6:05:04:03:02:01")
+    assert raw == bytes([1, 2, 3, 4, 5, 0xC6, 1])
+    assert s.format_bt_addr(raw) == "C6:05:04:03:02:01 (random)"
+    assert s.parse_bt_addr("aa:bb:cc:dd:ee:ff", "public")[6] == 0
+    with pytest.raises(ValueError):
+        s.parse_bt_addr("C6:05:04")
+
+
+def test_parse_bond_list():
+    a = bytes([1, 2, 3, 4, 5, 0xC6, 1])
+    b = bytes([9, 8, 7, 6, 5, 4, 0])
+    got = s.parse_bond_list(struct.pack("<BBHB", 2, 3, 42, 2) + a + b)
+    assert got == {"bonds": [a, b], "max": 3, "window_s": 42, "link": 2}
+    assert s.parse_bond_list(struct.pack("<BBHB", 0, 3, 0, 0))["bonds"] == []
+    with pytest.raises(s.ProtocolError):
+        s.parse_bond_list(struct.pack("<BBHB", 1, 3, 0, 0) + a[:3])

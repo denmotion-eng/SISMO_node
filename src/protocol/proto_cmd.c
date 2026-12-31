@@ -3,6 +3,7 @@
  * @brief   Command parser and handlers (docs/protocol.md 5).
  */
 
+#include <errno.h>
 #include <string.h>
 
 #include "dsp_defs.h"
@@ -85,6 +86,8 @@ static bool prv_cacheable(uint8_t id)
         case PROTO_CMD_SET_IDENTITY:
         case PROTO_CMD_REBOOT:
         case PROTO_CMD_ENTER_DFU:
+        case PROTO_CMD_PAIR_OPEN:
+        case PROTO_CMD_UNPAIR:
             c = true;
             break;
         default:
@@ -804,6 +807,109 @@ static uint8_t prv_maintenance(proto_ctx_t *ctx, void (*hook)(void *ctx))
     return PROTO_ST_OK;
 }
 
+/* ---- Security (step 10a, docs/security.md 4) --------------------------- */
+
+static uint8_t prv_pair_open(const proto_ctx_t *ctx, uint8_t transport,
+                             const proto_frame_t *req, uint8_t *out,
+                             uint16_t *out_len)
+{
+    uint16_t window_s;
+    uint16_t left = 0U;
+
+    if (transport != PROTO_TRANSPORT_USB)
+    {
+        return PROTO_ST_USB_ONLY;
+    }
+    if (req->payload_len != 2U)
+    {
+        return PROTO_ST_BAD_LENGTH;
+    }
+    window_s = le_get_u16(req->payload);
+    if (window_s > PROTO_PAIR_WINDOW_MAX_S)
+    {
+        return PROTO_ST_BAD_PARAM;
+    }
+    if (ctx->ops.pair_open == NULL)
+    {
+        return PROTO_ST_UNSUPPORTED;
+    }
+    if (ctx->ops.pair_open(ctx->ops.ctx, window_s, &left) != 0)
+    {
+        return PROTO_ST_INTERNAL;
+    }
+    le_put_u16(out, left);
+    *out_len = 2U;
+    return PROTO_ST_OK;
+}
+
+static uint8_t prv_bond_list(const proto_ctx_t *ctx, uint8_t *out,
+                             size_t cap, uint16_t *out_len)
+{
+    proto_bonds_t b;
+    uint8_t       i;
+    size_t        n;
+
+    if (ctx->ops.bond_list == NULL)
+    {
+        return PROTO_ST_UNSUPPORTED;
+    }
+    (void)memset(&b, 0, sizeof(b));
+    if ((ctx->ops.bond_list(ctx->ops.ctx, &b) != 0) ||
+        (b.count > PROTO_BONDS_MAX))
+    {
+        return PROTO_ST_INTERNAL;
+    }
+    n = 5U + ((size_t)b.count * PROTO_BT_ADDR_LEN);
+    if (n > cap)
+    {
+        return PROTO_ST_INTERNAL;
+    }
+    out[0] = b.count;
+    out[1] = (uint8_t)PROTO_BONDS_MAX;
+    le_put_u16(&out[2], b.window_s_left);
+    out[4] = b.link_security;
+    for (i = 0U; i < b.count; i++)
+    {
+        (void)memcpy(&out[5U + ((size_t)i * PROTO_BT_ADDR_LEN)], b.addr[i],
+                     PROTO_BT_ADDR_LEN);
+    }
+    *out_len = (uint16_t)n;
+    return PROTO_ST_OK;
+}
+
+static uint8_t prv_unpair(const proto_ctx_t *ctx, uint8_t transport,
+                          const proto_frame_t *req, uint8_t *out,
+                          uint16_t *out_len)
+{
+    uint8_t left = 0U;
+    int32_t rc;
+
+    if (transport != PROTO_TRANSPORT_USB)
+    {
+        return PROTO_ST_USB_ONLY;
+    }
+    if (req->payload_len != PROTO_BT_ADDR_LEN)
+    {
+        return PROTO_ST_BAD_LENGTH;
+    }
+    if (ctx->ops.unpair == NULL)
+    {
+        return PROTO_ST_UNSUPPORTED;
+    }
+    rc = ctx->ops.unpair(ctx->ops.ctx, req->payload, &left);
+    if (rc == -ENOENT)
+    {
+        return PROTO_ST_NOT_FOUND;
+    }
+    if (rc != 0)
+    {
+        return PROTO_ST_INTERNAL;
+    }
+    out[0]   = left;
+    *out_len = 1U;
+    return PROTO_ST_OK;
+}
+
 /* ---- Dispatcher -------------------------------------------------------- */
 
 static uint8_t prv_expect_empty(const proto_frame_t *req)
@@ -958,6 +1064,19 @@ static uint8_t prv_dispatch(proto_ctx_t *ctx, uint8_t transport,
             {
                 st = prv_maintenance(ctx, ctx->ops.enter_dfu);
             }
+            break;
+        case PROTO_CMD_PAIR_OPEN:
+            st = prv_pair_open(ctx, transport, req, out, out_len);
+            break;
+        case PROTO_CMD_BOND_LIST:
+            st = prv_expect_empty(req);
+            if (st == PROTO_ST_OK)
+            {
+                st = prv_bond_list(ctx, out, cap, out_len);
+            }
+            break;
+        case PROTO_CMD_UNPAIR:
+            st = prv_unpair(ctx, transport, req, out, out_len);
             break;
         default:
             st = PROTO_ST_UNKNOWN_CMD;

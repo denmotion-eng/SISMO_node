@@ -41,6 +41,7 @@
 
 
 #include "anchor.h"
+#include "ble_security.h"
 #include "ble_transport.h"
 #include "preview.h"
 #include "proto_frame.h"
@@ -562,6 +563,7 @@ static void prv_follow_state(void)
                        ble_transport_subscribed(BLE_CH_PREVIEW));
     if (s_ble_ok)
     {
+        ble_security_tick();
         ble_transport_set_node_id(s_ctx.cfg.node_id);
         ble_transport_set_fast(s_ctx.bulk.active &&
                                (s_ctx.bulk.transport == PROTO_TRANSPORT_BLE));
@@ -671,7 +673,12 @@ int32_t proto_service_start(void)
     ops.reboot           = prv_reboot;
     ops.sync_beacon      = prv_sync_beacon;
     ops.clock_session    = prv_clock_session;
-    /* enter_dfu: step 10 (answers UNSUPPORTED). */
+    /* BLE bonds and pairing window (step 10a); USB only for the changing
+     * ones, which proto_cmd enforces. */
+    ops.pair_open        = ble_security_pair_open;
+    ops.bond_list        = ble_security_bond_list;
+    ops.unpair           = ble_security_unpair;
+    /* enter_dfu: step 10b (answers UNSUPPORTED). */
 
     k_work_init_delayable(&s_reboot_work, prv_reboot_handler);
     proto_cobs_rx_init(&s_cobs, s_rx_enc, sizeof(s_rx_enc));

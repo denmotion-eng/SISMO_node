@@ -8,6 +8,10 @@ handoff §11): `SYNC_BEACON` in 20 bytes (section 5.5), `start_flags` in `REC_ST
 `allow_unsynced`, and `GET_TIME` reports the clock (section 5.5). Receiver step R7
 (2026-12-30) adds the scheduled start of `REC_START_ALL`, same version: a node before it
 answers `UNSUPPORTED` to a future `start_at_us` (section 5.2).
+**`protocol_version` 3** (step 10a, 2026-12-30, design approved by Denis the same day in
+[security.md](security.md)): BLE bonding with an accept list, the `PAIR_OPEN`, `BOND_LIST` and
+`UNPAIR` commands and the `USB_ONLY` status (section 5.8). Frames and every other command are
+unchanged; over BLE, commands now need an encrypted link (section 3.2).
 Decisions marked **P-n** were accepted as proposed and are listed at the end. Block and session
 formats are in [log_format.md](log_format.md).
 
@@ -112,9 +116,14 @@ USB.
 - On connection the node asks for the 2M PHY and 251-byte data length. It
   prefers a 15–30 ms connection interval, and asks for 7.5–15 ms while a BLE
   download runs. The central decides.
-- No pairing or encryption yet: anyone in range can connect (`ERASE_ALL`
-  still needs its two-step confirmation). Step 10 adds bonding with an
-  accept list (RD-6, docs/review_2026-12-20.md).
+- Security (step 10a, RD-6, [security.md](security.md)): LE Secure
+  Connections bonding, Just Works, up to 3 bonds. Writing Command and
+  subscribing to Response, Preview or Bulk need an encrypted link (ATT
+  "insufficient encryption" before it). Pairing is accepted only while the
+  pairing window is open: 120 s after `PAIR_OPEN` over USB, and 5 min after
+  power-up while the node has no bond; it closes after one new bond.
+  Outside it the node connects only to its bonds (filter accept list); scan
+  requests stay open, so scanners still see it. USB needs no pairing.
 - The preview is sent over BLE only, while a central is subscribed to
   Preview and the mode is not off. USB carries no preview in v1.
 - Flow control: at most 8 notifications are queued in the stack. Preview
@@ -158,6 +167,7 @@ Measured on the DK with a Windows 11 PC (MediaTek adapter, `tools/sismo_dl.py
 | 0x0D | `BUSY` | Another long operation is running (download, erase) |
 | 0x0E | `NOT_SYNCED` | Needs a locked clock: a start while not locked without `allow_unsynced`, or Start all with a start time (step 9c) |
 | 0x0F | `INTERNAL` | Anything else; details in the node log |
+| 0x10 | `USB_ONLY` | Accepted on USB only: `PAIR_OPEN` and `UNPAIR` over BLE (protocol 3) |
 
 ## 5. Commands
 
@@ -189,6 +199,9 @@ Measured on the DK with a Windows 11 PC (MediaTek adapter, `tools/sismo_dl.py
 | 0x51 | `GET_TIME` | Sync |
 | 0x60 | `REBOOT` | Maintenance |
 | 0x61 | `ENTER_DFU` | Maintenance |
+| 0x70 | `PAIR_OPEN` | Security |
+| 0x71 | `BOND_LIST` | Security |
+| 0x72 | `UNPAIR` | Security |
 | 0xE0 | `PREVIEW_FFT` | Event |
 | 0xE1 | `PREVIEW_RAW` | Event |
 | 0xE2 | `BULK_DATA` | Event |
@@ -209,7 +222,7 @@ Response:
 | u8 | `major` | |
 | u8 | `minor` | |
 | u8 | `patch` | |
-| u8 | `protocol_version` | 2 (step 9b: 20-byte `SYNC_BEACON`, `start_flags`); 1 before |
+| u8 | `protocol_version` | 3 (step 10a: bonding, section 5.8); 2 from step 9b (20-byte `SYNC_BEACON`, `start_flags`); 1 before |
 | char[8] | `extra` | e.g. `dev` |
 | char[8] | `git_hash` | |
 | u16 | `max_frame_len` | For the transport that asked |
@@ -608,6 +621,33 @@ Preview bandwidth (frame overhead included):
 
 All three are under the ~2 KB/s per node budget.
 
+### 5.8 Security
+
+Protocol 3 (step 10a, [security.md](security.md) section 4). `PAIR_OPEN` and `UNPAIR` change the
+node's security, so they are accepted on USB only (`USB_ONLY` over BLE, SEC-6) and are retry-safe
+like every changing command.
+
+**`PAIR_OPEN` (0x70)**: u16 `window_s`, 0 closes the window, else 1 to 600 (`BAD_PARAM` above);
+the PC tool sends 120. The window replaces any time left. Response: u16 `window_s_left`.
+
+**`BOND_LIST` (0x71)**: request empty, any transport (read only). Response:
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| u8 | `count` | Bonds kept |
+| u8 | `max_bonds` | 3 |
+| u16 | `window_s_left` | 0: the pairing window is closed |
+| u8 | `link_security` | Of the BLE link now: 0 none or no link, 1 encrypted, 2 encrypted and bonded |
+| `count` × (u8[6], u8) | `bt_addr`, `bt_addr_type` | The bonds' identity addresses, little-endian, type 0 public, 1 random |
+
+**`UNPAIR` (0x72)**: u8[6] `bt_addr`, u8 `bt_addr_type`; type 0xFF deletes every bond. A central
+connected with that bond is disconnected, and advertising restarts with the new accept list.
+Response: u8 `bonds_left`. An address with no bond: `NOT_FOUND`. With no bond left and the window
+closed, no central can connect over BLE until `PAIR_OPEN` (or a reboot, which opens the 5 min
+window).
+
+PC tool: `sismo_dl.py pair --open [S]`, `pair --close`, `bonds`, `unpair ADDR` or
+`unpair --all` (USB). Over `--ble` the PC pairs when it connects.
 ## 6. Example
 
 `REC_STATUS` request with `seq` = 7. The CRC is shown as `cc cc`; the real

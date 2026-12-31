@@ -57,6 +57,8 @@ CMD = {
     "GET_PREVIEW": 0x44, "SET_PREVIEW": 0x45, "GET_IDENTITY": 0x46,
     "SET_IDENTITY": 0x47, "SYNC_BEACON": 0x50, "GET_TIME": 0x51,
     "REBOOT": 0x60, "ENTER_DFU": 0x61,
+    # Protocol 3 (step 10a, docs/security.md 4).
+    "PAIR_OPEN": 0x70, "BOND_LIST": 0x71, "UNPAIR": 0x72,
 }
 EVT_BULK_DATA = 0xE2
 EVT_BULK_END = 0xE3
@@ -68,7 +70,7 @@ STATUS = {
     0x04: "RECORDING", 0x05: "NOT_RECORDING", 0x06: "NOT_FOUND",
     0x07: "EXISTS", 0x08: "FLASH_FULL", 0x09: "FLASH_ERROR",
     0x0A: "SENSOR_ERROR", 0x0B: "UNSUPPORTED", 0x0C: "BAD_CONFIRM",
-    0x0D: "BUSY", 0x0E: "NOT_SYNCED", 0x0F: "INTERNAL",
+    0x0D: "BUSY", 0x0E: "NOT_SYNCED", 0x0F: "INTERNAL", 0x10: "USB_ONLY",
     # Answered by the SISMO receiver for a node (relay_protocol.md 3).
     0x20: "NO_NODE", 0x21: "NODE_LOST", 0x22: "RELAY_FULL",
     0x23: "RELAY_REFUSED", 0x24: "DOWNLOAD_ACTIVE", 0x25: "GPS_NOT_READY",
@@ -372,12 +374,46 @@ class BleNode(Link):
         if dev is None:
             raise SystemExit(f"No SISMO node found over BLE"
                              f"{f' named {target}' if target else ''}.")
-        client = BleakClient(dev)
-        await client.connect()
         self.port = f"BLE {dev.name or ''} {dev.address}".strip()
         chars = [BLE_RESPONSE, BLE_BULK] + ([BLE_PREVIEW] if preview else [])
-        for uuid in chars:
-            await client.start_notify(uuid, self._on_notify)
+        client = await self._open(BleakClient, dev, chars)
+        if client is None:
+            # Step 10a: the PC still holds a bond the node no longer has (the
+            # node was unpaired or erased), so encryption fails and the link
+            # drops. Forget the PC's bond and pair again, once.
+            print("BLE: encryption failed; removing this PC's bond and pairing "
+                  "again", file=sys.stderr)
+            client = await self._open(BleakClient, dev, chars, unpair=True)
+        if client is None:
+            raise SystemExit("BLE: the node refused this PC: open its pairing "
+                             "window over USB (sismo_dl.py pair --open).")
+        return client
+
+    async def _open(self, client_cls, dev, chars, unpair: bool = False):
+        """Connect, bond or encrypt, and subscribe; None if that fails."""
+        client = client_cls(dev)
+        if unpair:
+            try:
+                await client.unpair()
+            except Exception:  # no bond to remove, or backend-specific
+                pass
+        await client.connect()
+        # Commands and subscriptions need an encrypted link. Bond (Just
+        # Works) or, once bonded, encrypt with the stored keys. A node whose
+        # pairing window is closed refuses a new bond.
+        try:
+            await client.pair()
+        except Exception as exc:  # bleak raises backend-specific errors
+            print(f"BLE pairing failed ({exc})", file=sys.stderr)
+        try:
+            for uuid in chars:
+                await client.start_notify(uuid, self._on_notify)
+        except Exception:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            return None
         return client
 
     def _on_notify(self, _char, data: bytearray) -> None:
@@ -1030,6 +1066,72 @@ def cmd_reboot(node: Node, args) -> None:
     print("Node rebooting")
 
 
+# ---- BLE bonds (protocol 3, step 10a, docs/security.md 4) ---------------
+
+BT_ADDR_TYPE = {0: "public", 1: "random"}
+LINK_SECURITY = {0: "none", 1: "encrypted", 2: "encrypted, bonded"}
+UNPAIR_ALL = 0xFF
+
+
+def format_bt_addr(raw: bytes) -> str:
+    """u8[6] little-endian address + u8 type, as Zephyr prints it."""
+    text = ":".join(f"{b:02X}" for b in reversed(raw[:6]))
+    return f"{text} ({BT_ADDR_TYPE.get(raw[6], raw[6])})"
+
+
+def parse_bt_addr(text: str, addr_type: str = "random") -> bytes:
+    """'C6:05:04:03:02:01' to u8[6] little-endian + u8 type."""
+    parts = text.split(":")
+    if len(parts) != 6:
+        raise ValueError(f"{text!r}: not an address like C6:05:04:03:02:01")
+    raw = bytes(int(p, 16) for p in reversed(parts))
+    kind = {v: k for k, v in BT_ADDR_TYPE.items()}[addr_type]
+    return raw + bytes([kind])
+
+
+def parse_bond_list(payload: bytes) -> dict:
+    count, max_bonds, window_s, link = struct.unpack_from("<BBHB", payload)
+    bonds = [payload[5 + 7 * i:12 + 7 * i] for i in range(count)]
+    if any(len(b) != 7 for b in bonds):
+        raise ProtocolError("BOND_LIST: payload too short")
+    return {"bonds": bonds, "max": max_bonds, "window_s": window_s,
+            "link": link}
+
+
+def cmd_pair(node: Node, args) -> None:
+    window_s = 0 if args.close else args.open
+    if window_s is None:
+        raise SystemExit("pair: give --open [SECONDS] or --close")
+    left = struct.unpack("<H", node.request(
+        "PAIR_OPEN", struct.pack("<H", window_s)).payload)[0]
+    if left:
+        print(f"Pairing window open for {left} s: a central may bond now "
+              f"(the window closes after one new bond)")
+    else:
+        print("Pairing window closed: bonded centrals only")
+
+
+def cmd_bonds(node: Node, args) -> None:
+    b = parse_bond_list(node.request("BOND_LIST").payload)
+    window = f"open, {b['window_s']} s left" if b["window_s"] else "closed"
+    print(f"{len(b['bonds'])} of {b['max']} bonds; pairing window {window}; "
+          f"BLE link {LINK_SECURITY.get(b['link'], b['link'])}")
+    for raw in b["bonds"]:
+        print(f"  {format_bt_addr(raw)}")
+
+
+def cmd_unpair(node: Node, args) -> None:
+    if args.all:
+        raw = bytes(6) + bytes([UNPAIR_ALL])
+    elif args.addr:
+        raw = parse_bt_addr(args.addr, args.type)
+    else:
+        raise SystemExit("unpair: give an address or --all")
+    left = node.request("UNPAIR", raw).payload[0]
+    what = "every bond" if args.all else format_bt_addr(raw)
+    print(f"Unpaired {what}; {left} bonds left")
+
+
 # ---- Live preview (docs/protocol.md 5.7) --------------------------------
 
 PREVIEW_HDR = "<IqHIB"            # frame, t_us, rate_hz, rate_mhz, axis
@@ -1624,6 +1726,18 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("erase-all", help="erase every session")
     p.add_argument("--yes", action="store_true", help="no confirmation")
     sub.add_parser("reboot", help="reboot the node")
+    p = sub.add_parser("pair", help="open or close the BLE pairing window "
+                       "(USB only)")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--open", type=int, nargs="?", const=120, metavar="SECONDS",
+                   help="open it (default 120 s, at most 600)")
+    g.add_argument("--close", action="store_true", help="close it")
+    sub.add_parser("bonds", help="BLE bonds and the pairing window")
+    p = sub.add_parser("unpair", help="delete a BLE bond (USB only)")
+    p.add_argument("addr", nargs="?", help="address, e.g. C6:05:04:03:02:01")
+    p.add_argument("--type", choices=["random", "public"], default="random",
+                   help="address type (default random)")
+    p.add_argument("--all", action="store_true", help="every bond")
     p = sub.add_parser("preview", help="show the live preview (BLE only)")
     p.add_argument("--seconds", type=float, default=10.0,
                    help="how long to listen (default 10)")
@@ -1677,6 +1791,7 @@ def main(argv: list[str] | None = None) -> None:
          "start": cmd_start, "stop": cmd_stop, "config": cmd_config,
          "selftest": cmd_selftest, "erase": cmd_erase,
          "erase-all": cmd_erase_all, "reboot": cmd_reboot,
+         "pair": cmd_pair, "bonds": cmd_bonds, "unpair": cmd_unpair,
          "download": cmd_download, "preview": cmd_preview,
          "receiver": cmd_receiver}[args.cmd](node, args)
     except ProtocolError as exc:

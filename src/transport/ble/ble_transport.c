@@ -13,6 +13,11 @@
  * connection carries that connection's generation, so its late callback
  * cannot free a slot of the current one.
  *
+ * Security (step 10a, docs/security.md 3): Command writes and the three
+ * CCCs need an encrypted link. While the pairing window is closed the node
+ * advertises with the filter accept list for connections, filled from its
+ * bonds (ble_security.c); scan requests stay open, so scanners still see it.
+ *
  * Style: BARR-C naming, MISRA-inspired subset.
  */
 
@@ -26,9 +31,11 @@
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/settings/settings.h>
 #include <zephyr/sys/atomic.h>
 
 #include "ble_transport.h"
+#include "ble_security.h"
 #include "anchor.h"
 
 LOG_MODULE_REGISTER(ble_transport, LOG_LEVEL_INF);
@@ -40,10 +47,15 @@ LOG_MODULE_REGISTER(ble_transport, LOG_LEVEL_INF);
 #define BLE_ATT_OVERHEAD    (3U)
 #define BLE_NAME_MAX        (16U)
 
-/* Advertising interval 100-150 ms (BT_GAP_ADV_FAST_INT_*_2). */
+/* Advertising interval 100-150 ms (BT_GAP_ADV_FAST_INT_*_2). Open to all
+ * while the pairing window is open; else connections from bonds only. */
 #define BLE_ADV_PARAM \
     BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONN, BT_GAP_ADV_FAST_INT_MIN_2, \
                     BT_GAP_ADV_FAST_INT_MAX_2, NULL)
+#define BLE_ADV_PARAM_BONDED \
+    BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONN | BT_LE_ADV_OPT_FILTER_CONN, \
+                    BT_GAP_ADV_FAST_INT_MIN_2, BT_GAP_ADV_FAST_INT_MAX_2, \
+                    NULL)
 
 #define BLE_UUID(n) \
     BT_UUID_128_ENCODE(0x60160000U + (n), 0x02faU, 0x4f83U, 0x9fdeU, \
@@ -76,6 +88,11 @@ static char              s_name[BLE_NAME_MAX];
 static struct k_work     s_adv_work;
 static uint32_t          s_rx_drops;
 static bool              s_fast;        /* short interval asked for     */
+/* Set by a disconnection: the next recycled connection object restarts
+ * advertising. Not on every recycle: stopping connectable advertising frees
+ * the advertiser's connection object too, and restarting from that looped
+ * (seen in step 10a, a restart every ~16 ms). */
+static atomic_t          s_adv_after_disc;
 
 /* ---- GATT service ------------------------------------------------------ */
 
@@ -147,16 +164,17 @@ BT_GATT_SERVICE_DEFINE(s_svc,
     BT_GATT_CHARACTERISTIC(&s_uuid_cmd.uuid,
                            BT_GATT_CHRC_WRITE_WITHOUT_RESP |
                            BT_GATT_CHRC_WRITE,
-                           BT_GATT_PERM_WRITE, NULL, prv_cmd_write, NULL),
+                           BT_GATT_PERM_WRITE_ENCRYPT, NULL, prv_cmd_write,
+                           NULL),
     BT_GATT_CHARACTERISTIC(&s_uuid_rsp.uuid, BT_GATT_CHRC_NOTIFY,
                            BT_GATT_PERM_NONE, NULL, NULL, NULL),
-    BT_GATT_CCC(prv_rsp_ccc, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
+    BT_GATT_CCC(prv_rsp_ccc, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE_ENCRYPT),
     BT_GATT_CHARACTERISTIC(&s_uuid_prev.uuid, BT_GATT_CHRC_NOTIFY,
                            BT_GATT_PERM_NONE, NULL, NULL, NULL),
-    BT_GATT_CCC(prv_prev_ccc, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
+    BT_GATT_CCC(prv_prev_ccc, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE_ENCRYPT),
     BT_GATT_CHARACTERISTIC(&s_uuid_bulk.uuid, BT_GATT_CHRC_NOTIFY,
                            BT_GATT_PERM_NONE, NULL, NULL, NULL),
-    BT_GATT_CCC(prv_bulk_ccc, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
+    BT_GATT_CCC(prv_bulk_ccc, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE_ENCRYPT),
 );
 
 /* Value attributes of the notify characteristics, by ble_channel_t:
@@ -180,6 +198,8 @@ static void prv_adv_start(void)
     static const uint8_t flags = BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR;
     struct bt_data ad[2];
     int            rc;
+    bool           bonds_only;
+    uint8_t        n_accept = 0U;
 
     if (s_node_id == 0U)
     {
@@ -202,15 +222,32 @@ static void prv_adv_start(void)
     ad[1].data_len = (uint8_t)strlen(s_name);
     ad[1].data     = (const uint8_t *)s_name;
 
-    rc = bt_le_adv_start(BLE_ADV_PARAM, ad, ARRAY_SIZE(ad), s_sd,
-                         ARRAY_SIZE(s_sd));
+    if (ble_security_window_open())
+    {
+        rc = bt_le_adv_start(BLE_ADV_PARAM, ad, ARRAY_SIZE(ad), s_sd,
+                             ARRAY_SIZE(s_sd));
+        bonds_only = false;
+    }
+    else
+    {
+        /* Not advertising here (stopped by the caller, or not yet started). */
+        n_accept = ble_security_fill_accept_list();
+        rc = bt_le_adv_start(BLE_ADV_PARAM_BONDED, ad, ARRAY_SIZE(ad), s_sd,
+                             ARRAY_SIZE(s_sd));
+        bonds_only = true;
+    }
     if ((rc != 0) && (rc != -EALREADY))
     {
         LOG_ERR("advertising failed (%d)", rc);
     }
+    else if (bonds_only)
+    {
+        LOG_INF("advertising as %s, %u bonded centrals only", s_name,
+                (unsigned int)n_accept);
+    }
     else
     {
-        LOG_INF("advertising as %s", s_name);
+        LOG_INF("advertising as %s, pairing window open", s_name);
     }
 }
 
@@ -288,13 +325,17 @@ static void prv_disconnected(struct bt_conn *conn, uint8_t reason)
     (void)atomic_inc(&s_gen);
     s_fast = false;   /* a new connection starts at the normal interval */
     anchor_forget();  /* the next link counts its events from 0 */
+    atomic_set(&s_adv_after_disc, 1);
     k_sem_give(&s_tx_sem);
     LOG_INF("disconnected (reason 0x%02x)", reason);
 }
 
 static void prv_recycled(void)
 {
-    (void)k_work_submit(&s_adv_work);
+    if (atomic_cas(&s_adv_after_disc, 1, 0))
+    {
+        (void)k_work_submit(&s_adv_work);
+    }
 }
 
 static void prv_param_updated(struct bt_conn *conn, uint16_t interval,
@@ -316,6 +357,20 @@ static void prv_phy_updated(struct bt_conn *conn,
             param->rx_phy);
 }
 
+static void prv_security_changed(struct bt_conn *conn, bt_security_t level,
+                                 enum bt_security_err err)
+{
+    (void)conn;
+    if (err != BT_SECURITY_ERR_SUCCESS)
+    {
+        LOG_WRN("security failed (%d), level %d", (int)err, (int)level);
+    }
+    else
+    {
+        LOG_INF("link encrypted, security level %d", (int)level);
+    }
+}
+
 static void prv_data_len_updated(struct bt_conn *conn,
                                  struct bt_conn_le_data_len_info *info)
 {
@@ -332,6 +387,7 @@ BT_CONN_CB_DEFINE(s_conn_cb) = {
     .le_param_updated    = prv_param_updated,
     .le_phy_updated      = prv_phy_updated,
     .le_data_len_updated = prv_data_len_updated,
+    .security_changed    = prv_security_changed,
 };
 
 static void prv_mtu_updated(struct bt_conn *conn, uint16_t tx, uint16_t rx)
@@ -383,16 +439,46 @@ int32_t ble_transport_init(struct k_sem *rx_sem, uint8_t node_id)
     k_work_init(&s_adv_work, prv_adv_work);
     bt_gatt_cb_register(&s_gatt_cb);
 
+    (void)ble_security_register();
     rc = bt_enable(NULL);
     if (rc != 0)
     {
         LOG_ERR("Bluetooth enable failed (%d)", rc);
         return (int32_t)rc;
     }
+    /* Bonds (step 10a): the settings subsystem is up (proto_service). */
+    rc = settings_load_subtree("bt");
+    if (rc != 0)
+    {
+        LOG_ERR("bonds not loaded (%d)", rc);
+    }
+    ble_security_start();
     /* Anchor point reports (step 9): the node runs on without them. */
     (void)anchor_init();
     prv_adv_start();
     return 0;
+}
+
+void ble_transport_adv_refresh(void)
+{
+    (void)k_work_submit(&s_adv_work);
+}
+
+uint8_t ble_transport_link_security(void)
+{
+    struct bt_conn *conn = prv_conn_get();
+    uint8_t         sec  = PROTO_LINK_NONE;
+
+    if (conn != NULL)
+    {
+        if (bt_conn_get_security(conn) >= BT_SECURITY_L2)
+        {
+            sec = bt_le_bond_exists(BT_ID_DEFAULT, bt_conn_get_dst(conn)) ?
+                  PROTO_LINK_BONDED : PROTO_LINK_ENCRYPTED;
+        }
+        bt_conn_unref(conn);
+    }
+    return sec;
 }
 
 size_t ble_transport_read(uint8_t *buf, size_t cap)
