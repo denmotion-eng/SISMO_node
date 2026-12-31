@@ -592,8 +592,12 @@ static void prv_follow_state(void)
     {
         ble_security_tick();
         ble_transport_set_node_id(s_ctx.cfg.node_id);
-        ble_transport_set_fast(s_ctx.bulk.active &&
-                               (s_ctx.bulk.transport == PROTO_TRANSPORT_BLE));
+        /* Short interval for a download or a firmware update over BLE
+         * (one SMP chunk per round trip, step 10b-3). */
+        ble_transport_set_fast((s_ctx.bulk.active &&
+                                (s_ctx.bulk.transport == PROTO_TRANSPORT_BLE)) ||
+                               (s_ctx.dfu_mode &&
+                                (s_ctx.dfu_transport == PROTO_TRANSPORT_BLE)));
     }
 }
 

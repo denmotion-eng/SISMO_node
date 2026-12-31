@@ -553,6 +553,8 @@ session properly, then reboots after about 100 ms.
   `REC_START` and `REC_START_ALL` answer `BUSY`, `DFU_SMP` is accepted.
   `REC_STATUS` reports state 4. Sent again in DFU mode: `OK`, restarts the
   idle time.
+- Over BLE the node asks for the short connection interval (7.5–15 ms) while
+  in DFU mode, as during a download (step 10b-3).
 - DFU mode ends on a reset (`REBOOT`, or the reset that installs an update),
   or 10 min after the last `ENTER_DFU` or `DFU_SMP`.
 - Accepted over USB and BLE (the link is encrypted and bonded; MCUboot only

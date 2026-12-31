@@ -197,6 +197,9 @@ typedef struct
      * reset or PROTO_DFU_IDLE_MS after the last ENTER_DFU or DFU_SMP. */
     bool             dfu_mode;
     uint32_t         dfu_last_ms;
+    /** Transport of the last ENTER_DFU or DFU_SMP: over BLE the node asks
+     *  for the short connection interval while in DFU mode (step 10b-3). */
+    uint8_t          dfu_transport;
 } proto_ctx_t;
 
 /** Initialise; cfg is the persisted configuration loaded by the caller. */

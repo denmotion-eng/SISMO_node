@@ -817,7 +817,7 @@ static uint8_t prv_maintenance(proto_ctx_t *ctx, void (*hook)(void *ctx))
 /* ENTER_DFU: refused while recording, waiting to start or downloading
  * (DFU-4); otherwise DFU mode, again if already in it (restarts the idle
  * time). */
-static uint8_t prv_enter_dfu(proto_ctx_t *ctx)
+static uint8_t prv_enter_dfu(proto_ctx_t *ctx, uint8_t transport)
 {
     if ((ctx->ops.enter_dfu == NULL) || (ctx->ops.dfu_smp == NULL))
     {
@@ -827,15 +827,17 @@ static uint8_t prv_enter_dfu(proto_ctx_t *ctx)
     {
         return PROTO_ST_BUSY;
     }
-    ctx->dfu_mode    = true;
-    ctx->dfu_last_ms = prv_now_ms(ctx);
+    ctx->dfu_mode      = true;
+    ctx->dfu_last_ms   = prv_now_ms(ctx);
+    ctx->dfu_transport = transport;
     ctx->ops.enter_dfu(ctx->ops.ctx);
     return PROTO_ST_OK;
 }
 
 /* DFU_SMP: one SMP packet to MCUmgr, its reply as the payload. */
-static uint8_t prv_dfu_smp(proto_ctx_t *ctx, const proto_frame_t *req,
-                           uint8_t *out, size_t cap, uint16_t *out_len)
+static uint8_t prv_dfu_smp(proto_ctx_t *ctx, uint8_t transport,
+                           const proto_frame_t *req, uint8_t *out, size_t cap,
+                           uint16_t *out_len)
 {
     size_t  n = 0U;
     int32_t rc;
@@ -852,7 +854,8 @@ static uint8_t prv_dfu_smp(proto_ctx_t *ctx, const proto_frame_t *req,
     {
         return PROTO_ST_BUSY;
     }
-    ctx->dfu_last_ms = prv_now_ms(ctx);
+    ctx->dfu_last_ms   = prv_now_ms(ctx);
+    ctx->dfu_transport = transport;
     rc = ctx->ops.dfu_smp(ctx->ops.ctx, req->payload, req->payload_len, out,
                           cap, &n);
     if (rc == -ENOMEM)
@@ -1122,11 +1125,11 @@ static uint8_t prv_dispatch(proto_ctx_t *ctx, uint8_t transport,
             st = prv_expect_empty(req);
             if (st == PROTO_ST_OK)
             {
-                st = prv_enter_dfu(ctx);
+                st = prv_enter_dfu(ctx, transport);
             }
             break;
         case PROTO_CMD_DFU_SMP:
-            st = prv_dfu_smp(ctx, req, out, cap, out_len);
+            st = prv_dfu_smp(ctx, transport, req, out, cap, out_len);
             break;
         case PROTO_CMD_PAIR_OPEN:
             st = prv_pair_open(ctx, transport, req, out, out_len);

@@ -1288,6 +1288,7 @@ ZTEST(protocol, test_dfu_mode_and_smp)
     zassert_equal(cmd0(PROTO_CMD_ENTER_DFU), PROTO_ST_OK, "");
     zassert_equal(g_dfu_enters, 1U, "");
     zassert_equal(rec_state(), 4U, "REC_STATUS state 4: DFU mode");
+    zassert_equal(g_ctx.dfu_transport, PROTO_TRANSPORT_USB, "entered over USB");
     zassert_equal(cmd(PROTO_CMD_DFU_SMP, smp, sizeof(smp)), PROTO_ST_OK, "");
     zassert_equal(g_r.payload_len, sizeof(smp), "SMP reply");
     zassert_equal(g_r.payload[0], 0x03U, "reply from the hook");
@@ -1312,6 +1313,8 @@ ZTEST(protocol, test_dfu_mode_and_smp)
     /* Over BLE the reply room follows the link's frame size. */
     zassert_equal(ble_cmd(PROTO_CMD_DFU_SMP, smp, sizeof(smp)), PROTO_ST_OK, "");
     zassert_equal(g_dfu_cap, BLE_MAX - 7U, "");
+    zassert_equal(g_ctx.dfu_transport, PROTO_TRANSPORT_BLE,
+                  "the last DFU_SMP came over BLE: short interval (10b-3)");
 
     /* Each DFU_SMP restarts the idle time; then DFU mode ends. */
     g_now_ms += PROTO_DFU_IDLE_MS - 1U;

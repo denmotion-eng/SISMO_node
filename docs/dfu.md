@@ -135,7 +135,9 @@ Rate estimates: over BLE one chunk per round trip, about
 30–60 ms at a 15–30 ms interval, so 7–15 kB/s and 40–80 s for app plus
 network image; over USB a few seconds. **Measured (10b-3, 426 KB app):** USB
 38.8 kB/s (11 s); through the receiver 6.9 kB/s (62 s, 30 ms interval); over
-BLE from Windows 2.9 kB/s (148 s).
+BLE from Windows 2.9 kB/s (148 s). With the short interval in DFU mode
+(7.5–15 ms asked, 15 ms given): through the receiver 12.1 kB/s (35 s), over
+BLE from Windows 5.4 kB/s (79 s).
 
 ## 5. DFU mode and the protocol (DFU-4), node protocol 4
 
