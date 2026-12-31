@@ -210,11 +210,13 @@ def upload_body(image: int, off: int, data: bytes, total: int,
     return body
 
 
-def chunk_size(max_packet: int, image: int, total: int) -> int:
-    """Largest data chunk whose upload request fits max_packet (the first
-    chunk, with len and sha, is the largest request)."""
+def chunk_size(max_packet: int, image: int, total: int,
+               first: bool = True) -> int:
+    """Largest data chunk whose upload request fits max_packet: the first
+    chunk (with len and sha) or a later one (about 45 bytes more data)."""
+    off = 0 if first else max(total - 1, 1)
     empty = smp_packet(OP_WRITE, GROUP_IMAGE, IMG_UPLOAD, 0,
-                       upload_body(image, 0, b"", total, bytes(32)))
+                       upload_body(image, off, b"", total, bytes(32)))
     # +4: the data's CBOR length head grows from 1 to up to 3 bytes, and a
     # later "off" up to 5; keep the margin even.
     room = max_packet - len(empty) - 4

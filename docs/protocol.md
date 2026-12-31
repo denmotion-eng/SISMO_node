@@ -105,7 +105,7 @@ link layer already delimits packets.
 | n | Characteristic | Properties | Carries |
 | --- | --- | --- | --- |
 | 1 | (service) | | |
-| 2 | Command | write without response, write | Requests, up to 64 bytes |
+| 2 | Command | write without response, write | Requests, up to 495 bytes (64 before step 10b-3), and at most the ATT MTU − 3 |
 | 3 | Response | notify | Responses |
 | 4 | Preview | notify | `PREVIEW_*` events |
 | 5 | Bulk | notify | `BULK_*` events |
@@ -569,7 +569,9 @@ CBOR body, 1 to 2,048 bytes). Response: the SMP reply packet.
   for install). The host resets the node with `REBOOT`; MCUboot then checks
   the signature and installs (overwrite-only, the app and network core images
   in one operation, dfu.md 3).
-- Over BLE a request is at most 64 bytes until step 10b-3.
+- Over BLE a request is at most 495 bytes and the ATT MTU − 3 (step 10b-3;
+  64 before), so an SMP packet of at most 489 bytes. Through the SISMO
+  receiver the same (its relay limit, SISMO_receiver `relay_protocol.md` 2.2).
 
 ### 5.7 Preview events
 

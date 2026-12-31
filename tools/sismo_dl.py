@@ -347,6 +347,11 @@ BLE_PREVIEW = "60160004-02fa-4f83-9fde-2e1481c4853a"
 BLE_BULK = "60160005-02fa-4f83-9fde-2e1481c4853a"
 
 
+class BleConnectError(Exception):
+    """No node found, or the node refused this PC (a SystemExit raised in
+    the bleak loop thread would end that thread instead)."""
+
+
 class BleNode(Link):
     """The node over BLE (bleak): one frame per write or notification.
 
@@ -366,7 +371,14 @@ class BleNode(Link):
         self.thread = threading.Thread(target=self.loop.run_forever,
                                        daemon=True)
         self.thread.start()
-        self.client = self._run(self._connect(target, preview), 40.0)
+        try:
+            self.client = self._run(self._connect(target, preview), 40.0)
+        except BaseException as exc:
+            # Stop the loop thread: a failed connect leaves nothing to close.
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            if isinstance(exc, BleConnectError):
+                raise SystemExit(str(exc)) from None
+            raise
         self.max_frame = self.client.mtu_size - 3
 
     def _run(self, coro, timeout: float | None = None):
@@ -387,9 +399,10 @@ class BleNode(Link):
 
         dev = await BleakScanner.find_device_by_filter(match, timeout=15.0)
         if dev is None:
-            raise SystemExit(f"No SISMO node found over BLE"
+            raise BleConnectError(f"No SISMO node found over BLE"
                              f"{f' named {target}' if target else ''}.")
         self.port = f"BLE {dev.name or ''} {dev.address}".strip()
+        self.address = dev.address
         chars = [BLE_RESPONSE, BLE_BULK] + ([BLE_PREVIEW] if preview else [])
         client = await self._open(BleakClient, dev, chars)
         if client is None:
@@ -400,7 +413,7 @@ class BleNode(Link):
                   "again", file=sys.stderr)
             client = await self._open(BleakClient, dev, chars, unpair=True)
         if client is None:
-            raise SystemExit("BLE: the node refused this PC: open its pairing "
+            raise BleConnectError("BLE: the node refused this PC: open its pairing "
                              "window over USB (sismo_dl.py pair --open).")
         return client
 
@@ -435,6 +448,8 @@ class BleNode(Link):
         self.q.put(bytes(data))
 
     def close(self) -> None:
+        if not self.loop.is_running():
+            return  # closed already (dfu closes it before the reset)
         try:
             self._run(self.client.disconnect(), 10.0)
         finally:
@@ -1219,6 +1234,10 @@ def cmd_unpair(node: Node, args) -> None:
 
 # Largest SMP packet in one DFU_SMP request over USB (PROTO_DFU_SMP_MAX).
 DFU_SMP_MAX_USB = 2048
+# Largest request on the node's Command characteristic (step 10b-3; 64
+# before), and the request frame's own bytes (build_request).
+BLE_REQ_MAX = 495
+REQ_OVERHEAD = 6
 # The node waits up to 5 s for MCUmgr's reply (src/dfu/dfu_smp.c).
 DFU_SMP_TIMEOUT = 8.0
 # After the reset: MCUboot checks and installs (about 15 s for the app on
@@ -1259,12 +1278,13 @@ class Smp:
 
     def upload(self, img: smp.Image, max_packet: int, progress=None) -> None:
         total = len(img.data)
-        size = smp.chunk_size(max_packet, img.image, total)
+        first = smp.chunk_size(max_packet, img.image, total)
+        later = smp.chunk_size(max_packet, img.image, total, first=False)
         sha = img.sha256
         off = 0
         stuck = 0
         while off < total:
-            data = img.data[off:off + size]
+            data = img.data[off:off + (first if off == 0 else later)]
             rsp = self.call(smp.OP_WRITE, smp.GROUP_IMAGE, smp.IMG_UPLOAD,
                             smp.upload_body(img.image, off, data, total, sha))
             nxt = rsp.get("off")
@@ -1320,10 +1340,70 @@ def wait_node_back(port: str, timeout: float) -> tuple[Node, float]:
     raise SystemExit(f"dfu: the node did not come back within {timeout:.0f} s")
 
 
+def dfu_max_packet(node: Link) -> int:
+    """Largest SMP packet one DFU_SMP request carries over this link
+    (protocol.md 5.6): 2,048 over USB; over BLE the request limit (495, and
+    the ATT MTU - 3); through the receiver also its input limit
+    (R_GET_VERSION max_envelope_len, the envelope's address byte off)."""
+    if isinstance(node, Node):
+        return DFU_SMP_MAX_USB
+    frame = min(node.max_frame, BLE_REQ_MAX)
+    if isinstance(node, Receiver):
+        p = node.receiver_request("R_GET_VERSION").payload
+        frame = min(frame, struct.unpack_from("<H", p, 20)[0] - 1)
+    return frame - REQ_OVERHEAD
+
+
+def wait_ble_back(address: str, timeout: float) -> tuple[BleNode, float]:
+    """Connect again to the node over BLE after its reset."""
+    t0 = time.monotonic()
+    time.sleep(1.0)
+    while time.monotonic() - t0 < timeout:
+        try:
+            node = BleNode(address, timeout=2.0, retries=1)
+        # Not advertising yet, or refused: bleak raises backend errors.
+        except (SystemExit, Exception):  # noqa: BLE001
+            time.sleep(1.0)
+            continue
+        try:
+            node.request("GET_VERSION")
+            return node, time.monotonic() - t0
+        except ProtocolError:
+            node.close()
+            time.sleep(1.0)
+    raise SystemExit(f"dfu: the node did not come back within {timeout:.0f} s")
+
+
+def wait_relay_back(rx: Receiver, timeout: float) -> tuple[Receiver, float]:
+    """Wait until the receiver has the node ready again after its reset
+    (the receiver reconnects on its own; until then NO_NODE)."""
+    t0 = time.monotonic()
+    old = rx.timeout, rx.retries
+    rx.timeout, rx.retries = 2.0, 1
+    try:
+        time.sleep(1.0)
+        while time.monotonic() - t0 < timeout:
+            try:
+                rx.request("GET_VERSION")
+                return rx, time.monotonic() - t0
+            except ProtocolError:
+                time.sleep(0.5)
+    finally:
+        rx.timeout, rx.retries = old
+    raise SystemExit(f"dfu: the node did not come back within {timeout:.0f} s")
+
+
+def wait_back(node: Link, timeout: float) -> tuple[Link, float]:
+    """After REBOOT: the same link to the node, open again."""
+    if isinstance(node, Receiver):
+        return wait_relay_back(node, timeout)
+    node.close()
+    if isinstance(node, BleNode):
+        return wait_ble_back(node.address, timeout)
+    return wait_node_back(node.port, timeout)
+
+
 def cmd_dfu(node: Link, args) -> None:
-    if not isinstance(node, Node):
-        raise SystemExit("dfu: over USB only for now (BLE and the receiver "
-                         "come in step 10b-3)")
     try:
         images = smp.load_images(args.file)
     except (OSError, ValueError, KeyError) as exc:
@@ -1346,6 +1426,17 @@ def cmd_dfu(node: Link, args) -> None:
         where = f", board {img.board}" if img.board else ""
         print(f"Image {img.image}: {img.name}, {len(img.data)} B, version "
               f"{img.version}, hash {img.hash[:8].hex()}{where}")
+    max_packet = dfu_max_packet(node)
+    try:
+        chunk = smp.chunk_size(max_packet, 0, max(len(i.data) for i in images),
+                               first=False)
+    except ValueError:
+        raise SystemExit(f"dfu: this link carries requests of up to "
+                         f"{max_packet + REQ_OVERHEAD} bytes, too small for an "
+                         "upload (a receiver before step 10b-3 takes 64: "
+                         "update it)") from None
+    print(f"Over {node.port}: SMP packets up to {max_packet} B, chunks of "
+          f"{chunk} B")
 
     node.request("ENTER_DFU")
     s = Smp(node)
@@ -1366,7 +1457,14 @@ def cmd_dfu(node: Link, args) -> None:
                       f"({100 * off // total} %), {rate:.1f} kB/s",
                       end="", flush=True)
 
-        s.upload(img, DFU_SMP_MAX_USB, progress)
+        try:
+            s.upload(img, max_packet, progress)
+        except ProtocolError as exc:
+            if isinstance(node, Node):
+                raise
+            raise ProtocolError(f"{exc} (a node before step 10b-3 takes BLE "
+                                "requests of up to 64 bytes only: update it "
+                                "over USB)") from None
         dt = time.monotonic() - t0
         print(f"\n  image {img.image} uploaded in {dt:.1f} s "
               f"({len(img.data) / dt / 1000.0:.1f} kB/s)")
@@ -1385,11 +1483,9 @@ def cmd_dfu(node: Link, args) -> None:
         print(f"Uploaded in {up_s:.1f} s; installed at the next reset")
         return
 
-    port = node.port
     node.request("REBOOT")
-    node.close()
     print("Node resetting: MCUboot checks the images and installs them")
-    back, back_s = wait_node_back(port, DFU_BACK_TIMEOUT)
+    back, back_s = wait_back(node, DFU_BACK_TIMEOUT)
     try:
         back.timeout = args.timeout
         back.retries = 3
@@ -2025,7 +2121,7 @@ def main(argv: list[str] | None = None) -> None:
                    help="address type (default random)")
     p.add_argument("--all", action="store_true", help="every bond")
     p = sub.add_parser("dfu", help="firmware update: upload signed images, "
-                       "install, check (USB, step 10b)")
+                       "install, check (USB, --ble or --receiver; step 10b)")
     p.add_argument("file", help="build/dfu_application.zip, or one signed "
                    "app image (.bin)")
     p.add_argument("--app-only", action="store_true",

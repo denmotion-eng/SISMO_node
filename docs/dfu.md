@@ -1,7 +1,7 @@
 # Firmware update (node step 10b): MCUboot and signed DFU
 
 **Status: approved by Denis (2026-12-31), DFU-1 to DFU-6 as proposed.
-10b-1 and 10b-2 done (2026-12-31, measurements in `handoff.md` step 10b); next 10b-3.**
+10b-1 to 10b-3 done (2026-12-31, measurements in `handoff.md` step 10b); next 10b-4.**
 
 Requirement (handoff section 3): "MCUboot, DFU over BLE and USB (Zephyr
 MCUmgr)". RD-6: images are signed whatever the BLE option, so a foreign image
@@ -123,8 +123,7 @@ test, reset). Its packets reach it inside the SISMO protocol:
 - Over **BLE**: the Command characteristic takes up to 495 bytes (was 64),
   the same limit as the other direction. Chunks of about 440 bytes.
 - **Through the receiver**: the relay passes node frames as they are; only
-  its request limit (`RELAY_REQ_MAX` 64) goes to 495. A receiver change, in
-  a later receiver step.
+  its request limit (`RELAY_REQ_MAX` 64) goes to 495 (done with 10b-3).
 
 Why the tunnel: one port, one GATT service, one security policy (the
 encrypted link and the bonds of 10a apply as they are), and the receiver and
@@ -132,9 +131,11 @@ SISMO_web can update a node with no extra path. The cost: the PC tool speaks
 SMP itself (a small CBOR subset: image upload, image state, reset), and the
 standard tools and the phone app do not work (no phone bonds, SEC-2).
 
-Rate estimates (to measure): over BLE one chunk per round trip, about
+Rate estimates: over BLE one chunk per round trip, about
 30–60 ms at a 15–30 ms interval, so 7–15 kB/s and 40–80 s for app plus
-network image; over USB a few seconds.
+network image; over USB a few seconds. **Measured (10b-3, 426 KB app):** USB
+38.8 kB/s (11 s); through the receiver 6.9 kB/s (62 s, 30 ms interval); over
+BLE from Windows 2.9 kB/s (148 s).
 
 ## 5. DFU mode and the protocol (DFU-4), node protocol 4
 

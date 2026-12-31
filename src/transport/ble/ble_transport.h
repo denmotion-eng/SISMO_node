@@ -42,8 +42,9 @@ typedef enum
     BLE_CH_COUNT    = 3
 } ble_channel_t;
 
-/** Largest request accepted on the Command characteristic. */
-#define BLE_RX_FRAME_MAX    (64U)
+/** Largest request accepted on the Command characteristic: ATT MTU 498 - 3,
+ *  as the other direction (64 before step 10b-3, raised for DFU_SMP). */
+#define BLE_RX_FRAME_MAX    (495U)
 
 /**
  * Enable Bluetooth, register the service and start advertising as

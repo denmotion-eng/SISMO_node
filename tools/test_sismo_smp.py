@@ -8,7 +8,6 @@ import hashlib
 import struct
 
 import pytest
-
 import sismo_dl as s
 import sismo_smp as smp
 
@@ -100,6 +99,10 @@ def test_chunk_size_fits_the_packet():
             0, total - 1, bytes(size), total, bytes(32)))
         assert len(first) <= 2048 and len(later) <= 2048
         assert size > 1900
+        more = smp.chunk_size(2048, 0, total, first=False)
+        later = smp.smp_packet(smp.OP_WRITE, 1, 1, 255, smp.upload_body(
+            0, total - 1, bytes(more), total, bytes(32)))
+        assert len(later) <= 2048 and more > size
     with pytest.raises(ValueError):
         smp.chunk_size(60, 0, 1000)
 
@@ -194,3 +197,46 @@ def test_slot_helpers():
     assert s.slot_hash(imgs, 0, 1) == b"b"
     assert s.slot_hash(imgs, 1, 1) is None
     assert "pending" in s.describe_slots(imgs)
+
+
+# ---- Packet size per link (step 10b-3) -------------------------------------
+
+class FakeRx(s.Receiver):
+    """A Receiver without a port: R_GET_VERSION gives max_env."""
+
+    def __init__(self, max_env):
+        s.Link.__init__(self, timeout=1.0, retries=1)
+        self.max_env = max_env
+
+    def receiver_request(self, name, payload=b"", ok_only=True):
+        assert name == "R_GET_VERSION"
+        p = struct.pack("<BBBB8s8sHB", 0, 1, 0, 4, b"", b"", self.max_env, 4)
+        return s.Frame(0x80, 0, 0, p)
+
+
+def test_dfu_max_packet_per_link():
+    usb = object.__new__(s.Node)
+    assert s.dfu_max_packet(usb) == 2048
+    ble = object.__new__(s.BleNode)
+    ble.max_frame = 495
+    assert s.dfu_max_packet(ble) == 489
+    ble.max_frame = 244          # a smaller ATT MTU (247)
+    assert s.dfu_max_packet(ble) == 238
+    ble.max_frame = 524          # a larger one: the node's 495 still holds
+    assert s.dfu_max_packet(ble) == 489
+    assert s.dfu_max_packet(FakeRx(496)) == 489
+    assert s.dfu_max_packet(FakeRx(65)) == 58   # receiver before 10b-3
+    with pytest.raises(ValueError):
+        smp.chunk_size(58, 0, 425_000)
+
+
+@pytest.mark.parametrize("drop", [None, 0, 1312])
+def test_upload_in_ble_sized_requests(drop):
+    data = make_image(bytes((i * 3) & 0xFF for i in range(5000)))
+    img = smp.Image(0, "app", data, *smp.image_info(data))
+    node = FakeNode(drop_reply_at=drop)
+    assert smp.chunk_size(489, 0, len(data)) >= 400
+    assert smp.chunk_size(489, 0, len(data), first=False) >= 440
+    s.Smp(node).upload(img, 489)
+    assert bytes(node.slot) == data
+    assert node.max_req <= 489
