@@ -20,6 +20,8 @@ Usage (uv installs the dependencies on first run):
     uv run tools/sismo_dl.py receiver [--reboot | --uf2]
     uv run tools/sismo_dl.py --receiver start --all --id 31 --in 2
                                     (every ready node, 2 s ahead, step R7)
+    uv run tools/sismo_dl.py dfu build/dfu_application.zip [--app-only]
+                                    (firmware update over USB, step 10b)
     uv run tools/sismo_dl.py --help
 
 Protocol: docs/protocol.md (frames, COBS over USB, one frame per GATT
@@ -44,6 +46,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
+import sismo_smp as smp
 
 # ---- Protocol constants (docs/protocol.md) -------------------------------
 
@@ -57,6 +60,8 @@ CMD = {
     "GET_PREVIEW": 0x44, "SET_PREVIEW": 0x45, "GET_IDENTITY": 0x46,
     "SET_IDENTITY": 0x47, "SYNC_BEACON": 0x50, "GET_TIME": 0x51,
     "REBOOT": 0x60, "ENTER_DFU": 0x61,
+    # Protocol 4 (step 10b, docs/dfu.md 5).
+    "DFU_SMP": 0x62,
     # Protocol 3 (step 10a, docs/security.md 4).
     "PAIR_OPEN": 0x70, "BOND_LIST": 0x71, "UNPAIR": 0x72,
 }
@@ -80,7 +85,7 @@ ERASE_ALL_CODE = 0x45524153
 RANGE_G = {0: 0.5, 1: 1.0, 2: 2.0, 3: 4.0}
 WHEEL = {0: "unset", 1: "FL", 2: "FR", 3: "RL", 4: "RR"}
 STATE = {0: "idle", 1: "recording", 2: "waiting for start time",
-         3: "downloading"}
+         3: "downloading", 4: "DFU mode"}
 BULK_REASON = {0: "done", 1: "aborted", 2: "flash error"}
 
 # USB device of the node (CONFIG_CDC_ACM_SERIAL_VID / _PID).
@@ -1210,6 +1215,201 @@ def cmd_unpair(node: Node, args) -> None:
     print(f"Unpaired {what}; {left} bonds left")
 
 
+# ---- Firmware update (protocol 4, step 10b, docs/dfu.md) ----------------
+
+# Largest SMP packet in one DFU_SMP request over USB (PROTO_DFU_SMP_MAX).
+DFU_SMP_MAX_USB = 2048
+# The node waits up to 5 s for MCUmgr's reply (src/dfu/dfu_smp.c).
+DFU_SMP_TIMEOUT = 8.0
+# After the reset: MCUboot checks and installs (about 15 s for the app on
+# the DK, docs/handoff.md 10b-1), then the USB port comes back.
+DFU_BACK_TIMEOUT = 120.0
+
+
+class Smp:
+    """SMP calls through DFU_SMP (the node must be in DFU mode)."""
+
+    def __init__(self, node: Link):
+        self.node = node
+        self.seq = 0
+
+    def call(self, op: int, group: int, cmd: int, body: dict) -> dict:
+        self.seq = (self.seq + 1) & 0xFF
+        pkt = smp.smp_packet(op, group, cmd, self.seq, body)
+        old = self.node.timeout
+        self.node.timeout = max(old, DFU_SMP_TIMEOUT)
+        try:
+            rsp = self.node.request("DFU_SMP", pkt)
+        finally:
+            self.node.timeout = old
+        try:
+            return smp.smp_parse(rsp.payload, op, group, cmd, self.seq)
+        except smp.SmpError as exc:
+            raise ProtocolError(f"DFU_SMP: {exc}") from None
+
+    def state(self) -> list[dict]:
+        return self.call(smp.OP_READ, smp.GROUP_IMAGE, smp.IMG_STATE,
+                         {}).get("images", [])
+
+    def mark(self, image_hash: bytes) -> list[dict]:
+        """Mark an uploaded image for install at the next reset."""
+        return self.call(smp.OP_WRITE, smp.GROUP_IMAGE, smp.IMG_STATE,
+                         {"hash": image_hash, "confirm": False}
+                         ).get("images", [])
+
+    def upload(self, img: smp.Image, max_packet: int, progress=None) -> None:
+        total = len(img.data)
+        size = smp.chunk_size(max_packet, img.image, total)
+        sha = img.sha256
+        off = 0
+        stuck = 0
+        while off < total:
+            data = img.data[off:off + size]
+            rsp = self.call(smp.OP_WRITE, smp.GROUP_IMAGE, smp.IMG_UPLOAD,
+                            smp.upload_body(img.image, off, data, total, sha))
+            nxt = rsp.get("off")
+            if not isinstance(nxt, int) or not 0 <= nxt <= total:
+                raise ProtocolError(f"upload: bad offset {nxt!r} after {off}")
+            # The node answers where it wants the next chunk: after a lost
+            # reply (the tool's retry) that may be another offset.
+            stuck = stuck + 1 if nxt == off else 0
+            if stuck > 3:
+                raise ProtocolError(f"upload: no progress at offset {off}")
+            off = nxt
+            if progress:
+                progress(off, total)
+
+
+def describe_slots(images: list[dict]) -> str:
+    lines = []
+    for e in images:
+        flags = [k for k in ("active", "confirmed", "pending", "permanent")
+                 if e.get(k)]
+        h = e.get("hash", b"")
+        lines.append(f"  image {e.get('image', 0)} slot {e.get('slot')}: "
+                     f"{e.get('version', '?')}, hash {h[:8].hex()}"
+                     + (f" ({', '.join(flags)})" if flags else ""))
+    return "\n".join(lines) if lines else "  (no images listed)"
+
+
+def slot_hash(images: list[dict], image: int, slot: int) -> bytes | None:
+    for e in images:
+        if e.get("image", 0) == image and e.get("slot") == slot:
+            return e.get("hash")
+    return None
+
+
+def wait_node_back(port: str, timeout: float) -> tuple[Node, float]:
+    """Reopen the node's USB port after its reset; seconds it took."""
+    import serial
+
+    t0 = time.monotonic()
+    time.sleep(1.0)  # let the port go away first
+    while time.monotonic() - t0 < timeout:
+        try:
+            node = Node(port, timeout=2.0, retries=1)
+        except (serial.SerialException, OSError):
+            time.sleep(0.25)
+            continue
+        try:
+            node.request("GET_VERSION")
+            return node, time.monotonic() - t0
+        except ProtocolError:
+            node.close()
+            time.sleep(0.25)
+    raise SystemExit(f"dfu: the node did not come back within {timeout:.0f} s")
+
+
+def cmd_dfu(node: Link, args) -> None:
+    if not isinstance(node, Node):
+        raise SystemExit("dfu: over USB only for now (BLE and the receiver "
+                         "come in step 10b-3)")
+    try:
+        images = smp.load_images(args.file)
+    except (OSError, ValueError, KeyError) as exc:
+        raise SystemExit(f"dfu: {args.file}: {exc}") from None
+    if args.app_only:
+        images = [i for i in images if i.image == 0]
+    if not images:
+        raise SystemExit("dfu: no image to upload")
+
+    ver = get_version(node)
+    if ver["protocol"] < 4:
+        raise SystemExit(f"dfu: the node speaks protocol {ver['protocol']}; "
+                         "updates need protocol 4 (step 10b): flash it by SWD")
+    st = get_status(node)
+    if st["state"] in ("recording", "waiting for start time", "downloading"):
+        raise SystemExit(f"dfu: the node is {st['state']}: stop it first")
+    print(f"Node {ver['version']} (git {ver['git']}), protocol "
+          f"{ver['protocol']}")
+    for img in images:
+        where = f", board {img.board}" if img.board else ""
+        print(f"Image {img.image}: {img.name}, {len(img.data)} B, version "
+              f"{img.version}, hash {img.hash[:8].hex()}{where}")
+
+    node.request("ENTER_DFU")
+    s = Smp(node)
+    print("Slots before:\n" + describe_slots(s.state()))
+
+    t_all = time.monotonic()
+    for img in images:
+        t0 = time.monotonic()
+        last = [0.0]
+
+        def progress(off: int, total: int, t0=t0, last=last,
+                     n=img.image) -> None:
+            now = time.monotonic()
+            if now - last[0] >= 1.0 or off == total:
+                last[0] = now
+                rate = off / max(now - t0, 1e-6) / 1000.0
+                print(f"\r  image {n}: {off}/{total} B "
+                      f"({100 * off // total} %), {rate:.1f} kB/s",
+                      end="", flush=True)
+
+        s.upload(img, DFU_SMP_MAX_USB, progress)
+        dt = time.monotonic() - t0
+        print(f"\n  image {img.image} uploaded in {dt:.1f} s "
+              f"({len(img.data) / dt / 1000.0:.1f} kB/s)")
+    up_s = time.monotonic() - t_all
+
+    after = s.state()
+    for img in images:
+        if slot_hash(after, img.image, 1) != img.hash:
+            print("Slots after the upload:\n" + describe_slots(after))
+            raise SystemExit(f"dfu: image {img.image} in the secondary slot "
+                             "does not have the uploaded hash")
+    for img in images:
+        after = s.mark(img.hash)
+    print("Slots marked:\n" + describe_slots(after))
+    if args.no_reboot:
+        print(f"Uploaded in {up_s:.1f} s; installed at the next reset")
+        return
+
+    port = node.port
+    node.request("REBOOT")
+    node.close()
+    print("Node resetting: MCUboot checks the images and installs them")
+    back, back_s = wait_node_back(port, DFU_BACK_TIMEOUT)
+    try:
+        back.timeout = args.timeout
+        back.retries = 3
+        back.request("ENTER_DFU")
+        now = Smp(back).state()
+        print(f"Back after {back_s:.1f} s. Slots now:\n" + describe_slots(now))
+        missing = [i.image for i in images
+                   if slot_hash(now, i.image, 0) != i.hash and i.image == 0]
+        # The network core image is copied out of its slot by MCUboot and
+        # is not listed as running (step 10b-4 checks it).
+        back.request("REBOOT")  # leave DFU mode
+        if missing:
+            raise SystemExit("dfu: not installed (MCUboot refused it or kept "
+                             "the old image): image " +
+                             ", ".join(map(str, missing)))
+        print(f"Installed: upload {up_s:.1f} s, reset to back {back_s:.1f} s")
+    finally:
+        back.close()
+
+
 # ---- Live preview (docs/protocol.md 5.7) --------------------------------
 
 PREVIEW_HDR = "<IqHIB"            # frame, t_us, rate_hz, rate_mhz, axis
@@ -1824,6 +2024,14 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--type", choices=["random", "public"], default="random",
                    help="address type (default random)")
     p.add_argument("--all", action="store_true", help="every bond")
+    p = sub.add_parser("dfu", help="firmware update: upload signed images, "
+                       "install, check (USB, step 10b)")
+    p.add_argument("file", help="build/dfu_application.zip, or one signed "
+                   "app image (.bin)")
+    p.add_argument("--app-only", action="store_true",
+                   help="from the zip, the app-core image only")
+    p.add_argument("--no-reboot", action="store_true",
+                   help="upload and mark only; install at the next reset")
     p = sub.add_parser("preview", help="show the live preview (BLE only)")
     p.add_argument("--seconds", type=float, default=10.0,
                    help="how long to listen (default 10)")
@@ -1879,7 +2087,7 @@ def main(argv: list[str] | None = None) -> None:
          "erase-all": cmd_erase_all, "reboot": cmd_reboot,
          "pair": cmd_pair, "bonds": cmd_bonds, "unpair": cmd_unpair,
          "download": cmd_download, "preview": cmd_preview,
-         "receiver": cmd_receiver}[args.cmd](node, args)
+         "receiver": cmd_receiver, "dfu": cmd_dfu}[args.cmd](node, args)
     except ProtocolError as exc:
         raise SystemExit(str(exc)) from None
     finally:

@@ -78,6 +78,26 @@ static struct k_work_delayable s_tie_work;
 
 /* ---- Mirrored controller clock ----------------------------------------- */
 
+/*
+ * Connect an event to a task through DPPI. A soft reset (the REBOOT
+ * command, then MCUboot, step 10b) can leave an endpoint subscribed or
+ * published from the previous boot, and nrfx then refuses it (-EINVAL):
+ * nothing else uses these endpoints, so a leftover is cleared and logged.
+ */
+static int prv_conn(uint32_t eep, uint32_t tep, nrfx_gppi_handle_t *h)
+{
+    int ech = nrfx_gppi_ep_channel_get(eep);
+    int tch = nrfx_gppi_ep_channel_get(tep);
+
+    if ((ech >= 0) || (tch >= 0))
+    {
+        LOG_WRN("DPPI left from the last boot: event on %d, task on %d: "
+                "cleared", ech, tch);
+        nrfx_gppi_ep_clear(eep);
+        nrfx_gppi_ep_clear(tep);
+    }
+    return nrfx_gppi_conn_alloc(eep, tep, h);
+}
 static void prv_rtc_isr(nrf_rtc_event_t type, void *ctx)
 {
     (void)ctx;
@@ -109,7 +129,7 @@ static int prv_rtc_init(void)
 
     nrf_ipc_receive_config_set(NRF_IPC, ANCHOR_IPC_CH,
                                BIT(ANCHOR_IPC_CH));
-    rc = nrfx_gppi_conn_alloc(
+    rc = prv_conn(
         nrf_ipc_event_address_get(NRF_IPC, NRF_IPC_EVENT_RECEIVE_4),
         nrfx_rtc_task_address_get(&s_rtc, NRF_RTC_TASK_CLEAR), &h);
     if (rc < 0)
@@ -217,7 +237,7 @@ static int32_t prv_tie_start(void)
     {
         return -ENODEV;
     }
-    rc = nrfx_gppi_conn_alloc(
+    rc = prv_conn(
         nrfx_rtc_event_address_get(&s_rtc, NRF_RTC_EVENT_COMPARE_0),
         ts_capture_tie_task(), &h);
     if (rc < 0)

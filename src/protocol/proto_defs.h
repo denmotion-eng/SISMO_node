@@ -9,8 +9,15 @@
 /* 2 (step 9b): SYNC_BEACON in 20 bytes only, REC_START and REC_START_ALL
  * with start_flags (docs/protocol.md 5.2 and 5.5).
  * 3 (step 10a): PAIR_OPEN, BOND_LIST, UNPAIR and USB_ONLY (docs/protocol.md
- * 5.8, docs/security.md 4). */
-#define PROTO_VERSION              (3U)
+ * 5.8, docs/security.md 4).
+ * 4 (step 10b): ENTER_DFU defined (DFU mode), DFU_SMP, REC_STATUS state 4
+ * (docs/protocol.md 5.6, docs/dfu.md 5). */
+#define PROTO_VERSION              (4U)
+
+/* DFU_SMP (step 10b): largest SMP packet in one request, and DFU mode left
+ * after this long without a DFU_SMP (docs/dfu.md 5). */
+#define PROTO_DFU_SMP_MAX          (2048U)
+#define PROTO_DFU_IDLE_MS          (600000U)
 
 /* PAIR_OPEN window, seconds (step 10a). */
 #define PROTO_PAIR_WINDOW_MAX_S    (600U)
@@ -72,6 +79,7 @@
 
 #define PROTO_CMD_REBOOT            (0x60U)
 #define PROTO_CMD_ENTER_DFU         (0x61U)
+#define PROTO_CMD_DFU_SMP           (0x62U)
 
 #define PROTO_CMD_PAIR_OPEN         (0x70U)
 #define PROTO_CMD_BOND_LIST         (0x71U)

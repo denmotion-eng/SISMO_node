@@ -17,6 +17,7 @@ target_include_directories(app PRIVATE
     src/transport/ble
     src/security
     src/preview
+    src/dfu
     lib/adxl313
 )
 
@@ -47,6 +48,7 @@ target_sources(app PRIVATE
     src/transport/ble/ble_transport.c
     src/transport/ble/ble_security.c
     src/security/pair_window.c
+    src/dfu/dfu_smp.c
     src/preview/preview_engine.c
     src/preview/preview.c
     src/bench_shell.c

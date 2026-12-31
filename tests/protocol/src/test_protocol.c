@@ -162,6 +162,38 @@ static int32_t fake_unpair(void *ctx, const uint8_t *addr, uint8_t *left)
     return -ENOENT;
 }
 
+/* DFU (step 10b): the SMP reply is the request with bit 0 of its first
+ * byte set (an SMP read becomes a read response). */
+static uint32_t g_dfu_enters;
+static uint32_t g_dfu_calls;
+static int32_t  g_dfu_rc;
+static size_t   g_dfu_cap;
+
+static void fake_enter_dfu(void *ctx)
+{
+    ARG_UNUSED(ctx);
+    g_dfu_enters++;
+}
+
+static int32_t fake_dfu_smp(void *ctx, const uint8_t *req, size_t len,
+                            uint8_t *rsp, size_t cap, size_t *rsp_len)
+{
+    ARG_UNUSED(ctx);
+    g_dfu_calls++;
+    g_dfu_cap = cap;
+    if (g_dfu_rc != 0)
+    {
+        return g_dfu_rc;
+    }
+    if (len > cap)
+    {
+        return -E2BIG;
+    }
+    (void)memcpy(rsp, req, len);
+    rsp[0] |= 0x01U;
+    *rsp_len = len;
+    return 0;
+}
 /* ---- Helpers ----------------------------------------------------------- */
 
 /* Send one request; true if the node answered (response in g_r). */
@@ -266,6 +298,10 @@ static void before(void *fixture)
     g_window_asked = 0U;
     g_pair_opens = 0U;
     g_unpairs = 0U;
+    g_dfu_enters = 0U;
+    g_dfu_calls = 0U;
+    g_dfu_rc = 0;
+    g_dfu_cap = 0U;
 }
 
 ZTEST_SUITE(protocol, NULL, NULL, before, NULL, NULL);
@@ -1227,4 +1263,84 @@ ZTEST(protocol, test_security_without_hooks_is_unsupported)
     zassert_equal(cmd0(PROTO_CMD_BOND_LIST), PROTO_ST_UNSUPPORTED, "");
     zassert_equal(cmd(PROTO_CMD_UNPAIR, p, PROTO_BT_ADDR_LEN),
                   PROTO_ST_UNSUPPORTED, "");
+}
+
+/* ---- Firmware update (step 10b, docs/dfu.md 5) ------------------------- */
+
+static void dfu_hooks(void)
+{
+    g_ctx.ops.enter_dfu = fake_enter_dfu;
+    g_ctx.ops.dfu_smp   = fake_dfu_smp;
+}
+
+ZTEST(protocol, test_dfu_mode_and_smp)
+{
+    static const uint8_t smp[8] = { 0x02U, 0x00U, 0x00U, 0x00U,
+                                    0x00U, 0x01U, 0x01U, 0x00U };
+    static uint8_t       big[PROTO_DFU_SMP_MAX + 1U];
+
+    zassert_equal(cmd0(PROTO_CMD_ENTER_DFU), PROTO_ST_UNSUPPORTED, "no hooks");
+    dfu_hooks();
+    zassert_equal(cmd(PROTO_CMD_DFU_SMP, smp, sizeof(smp)), PROTO_ST_BUSY,
+                  "outside DFU mode");
+    zassert_equal(g_dfu_calls, 0U, "");
+
+    zassert_equal(cmd0(PROTO_CMD_ENTER_DFU), PROTO_ST_OK, "");
+    zassert_equal(g_dfu_enters, 1U, "");
+    zassert_equal(rec_state(), 4U, "REC_STATUS state 4: DFU mode");
+    zassert_equal(cmd(PROTO_CMD_DFU_SMP, smp, sizeof(smp)), PROTO_ST_OK, "");
+    zassert_equal(g_r.payload_len, sizeof(smp), "SMP reply");
+    zassert_equal(g_r.payload[0], 0x03U, "reply from the hook");
+    zassert_mem_equal(&g_r.payload[1], &smp[1], sizeof(smp) - 1U, "");
+    zassert_equal(g_dfu_cap, USB_MAX - 7U, "reply room: the frame less overhead");
+
+    zassert_equal(rec_start(5U, 0U), PROTO_ST_BUSY, "no recording in DFU mode");
+    zassert_equal(cmd0(PROTO_CMD_DFU_SMP), PROTO_ST_BAD_LENGTH, "empty");
+    zassert_equal(cmd(PROTO_CMD_DFU_SMP, big, sizeof(big)), PROTO_ST_BAD_LENGTH,
+                  "over 2048 bytes");
+    zassert_equal(cmd(PROTO_CMD_DFU_SMP, big, PROTO_DFU_SMP_MAX), PROTO_ST_OK,
+                  "2048 bytes");
+    g_dfu_rc = -ENOMEM;
+    zassert_equal(cmd(PROTO_CMD_DFU_SMP, smp, sizeof(smp)), PROTO_ST_BUSY,
+                  "no SMP buffer");
+    g_dfu_rc = -EIO;
+    zassert_equal(cmd(PROTO_CMD_DFU_SMP, smp, sizeof(smp)), PROTO_ST_INTERNAL,
+                  "");
+    zassert_equal(g_r.payload_len, 0U, "errors carry no payload");
+    g_dfu_rc = 0;
+
+    /* Over BLE the reply room follows the link's frame size. */
+    zassert_equal(ble_cmd(PROTO_CMD_DFU_SMP, smp, sizeof(smp)), PROTO_ST_OK, "");
+    zassert_equal(g_dfu_cap, BLE_MAX - 7U, "");
+
+    /* Each DFU_SMP restarts the idle time; then DFU mode ends. */
+    g_now_ms += PROTO_DFU_IDLE_MS - 1U;
+    proto_tick(&g_ctx);
+    zassert_equal(rec_state(), 4U, "still in DFU mode");
+    g_now_ms += 1U;
+    proto_tick(&g_ctx);
+    zassert_equal(rec_state(), 0U, "idle after 10 min without DFU_SMP");
+    zassert_equal(cmd(PROTO_CMD_DFU_SMP, smp, sizeof(smp)), PROTO_ST_BUSY, "");
+    zassert_equal(rec_start(5U, 0U), PROTO_ST_OK, "recording allowed again");
+}
+
+ZTEST(protocol, test_dfu_refused_while_recording)
+{
+    dfu_hooks();
+    zassert_equal(rec_start(1U, 0U), PROTO_ST_OK, "");
+    zassert_equal(cmd0(PROTO_CMD_ENTER_DFU), PROTO_ST_BUSY, "recording");
+    zassert_equal(g_dfu_enters, 0U, "");
+    zassert_true(g_store.recording, "the recording goes on");
+    zassert_equal(cmd0(PROTO_CMD_REC_STOP), PROTO_ST_OK, "");
+    zassert_equal(cmd0(PROTO_CMD_ENTER_DFU), PROTO_ST_OK, "after the stop");
+    zassert_equal(cmd0(PROTO_CMD_ENTER_DFU), PROTO_ST_OK, "again: still OK");
+}
+
+ZTEST(protocol, test_dfu_refused_while_waiting)
+{
+    dfu_hooks();
+    g_now_us = 1000000;
+    zassert_equal(start_at(7U, 5U, 3000000, 0U), PROTO_ST_OK, "");
+    zassert_equal(rec_state(), 2U, "waiting");
+    zassert_equal(cmd0(PROTO_CMD_ENTER_DFU), PROTO_ST_BUSY, "waiting to start");
 }

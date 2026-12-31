@@ -12,6 +12,10 @@ answers `UNSUPPORTED` to a future `start_at_us` (section 5.2).
 [security.md](security.md)): BLE bonding with an accept list, the `PAIR_OPEN`, `BOND_LIST` and
 `UNPAIR` commands and the `USB_ONLY` status (section 5.8). Frames and every other command are
 unchanged; over BLE, commands now need an encrypted link (section 3.2).
+**`protocol_version` 4** (step 10b, 2026-12-31, design approved by Denis the same day in
+[dfu.md](dfu.md)): `ENTER_DFU` defined (DFU mode), the new `DFU_SMP` carrying MCUmgr SMP
+packets for the firmware update, `REC_STATUS` state 4 (section 5.6). Requests over USB may
+now be up to 2,054 bytes (a `DFU_SMP`). Frames and every other command are unchanged.
 Decisions marked **P-n** were accepted as proposed and are listed at the end. Block and session
 formats are in [log_format.md](log_format.md).
 
@@ -58,11 +62,13 @@ Error handling:
   timeout (proposal: 1 s, 3 tries).
 - **Retries are safe**: for commands that change state (Start, Start all,
   Stop, Erase session, both Erase all commands, every Set, Reboot, Enter
-  DFU), the node remembers the last `(id, seq)` and its response, per
+  DFU, Pair open, Unpair), the node remembers the last `(id, seq)` and its response, per
   transport, for 5 s. A repeat within 5 s is answered from that copy and not
   executed again, so a retried Start does not open a second session.
   Read-only commands are always executed, so a new host run that restarts
-  its `seq` at 0 never gets a stale answer.
+  its `seq` at 0 never gets a stale answer. `DFU_SMP` is not remembered
+  either (its replies are too large): a retried upload chunk is run again,
+  and MCUmgr answers with the offset it wants next (section 5.6).
 
 ## 3. Transports
 
@@ -74,7 +80,8 @@ followed by a 0x00 delimiter.
 - After any error the receiver resyncs at the next 0x00.
 - Overhead: at most 1 byte per 254, plus the delimiter.
 - Maximum frame: 4200 bytes, enough for a whole 4096-byte log block in one
-  `BULK_DATA` event.
+  `BULK_DATA` event. Requests up to 2,054 bytes: a `DFU_SMP` with a 2,048-byte
+  SMP packet (protocol 4).
 - On the DK: the "nRF5340 USB" connector (not the J-Link one). The node
   enumerates as a USB serial port, product "SISMO node", VID 0x2FE3 /
   PID 0x0004, with the chip's device ID as USB serial number, which tells
@@ -164,7 +171,7 @@ Measured on the DK with a Windows 11 PC (MediaTek adapter, `tools/sismo_dl.py
 | 0x0A | `SENSOR_ERROR` | ADXL313 or I2C sensor did not answer |
 | 0x0B | `UNSUPPORTED` | Not available on this hardware (battery before a gauge exists) |
 | 0x0C | `BAD_CONFIRM` | Erase-all confirmation wrong or expired |
-| 0x0D | `BUSY` | Another long operation is running (download, erase) |
+| 0x0D | `BUSY` | Another long operation is running (download, erase); also `ENTER_DFU` while recording, waiting or downloading, a start in DFU mode, `DFU_SMP` outside DFU mode or with no SMP buffer free (protocol 4) |
 | 0x0E | `NOT_SYNCED` | Needs a locked clock: a start while not locked without `allow_unsynced`, or Start all with a start time (step 9c) |
 | 0x0F | `INTERNAL` | Anything else; details in the node log |
 | 0x10 | `USB_ONLY` | Accepted on USB only: `PAIR_OPEN` and `UNPAIR` over BLE (protocol 3) |
@@ -199,6 +206,7 @@ Measured on the DK with a Windows 11 PC (MediaTek adapter, `tools/sismo_dl.py
 | 0x51 | `GET_TIME` | Sync |
 | 0x60 | `REBOOT` | Maintenance |
 | 0x61 | `ENTER_DFU` | Maintenance |
+| 0x62 | `DFU_SMP` | Maintenance |
 | 0x70 | `PAIR_OPEN` | Security |
 | 0x71 | `BOND_LIST` | Security |
 | 0x72 | `UNPAIR` | Security |
@@ -222,7 +230,7 @@ Response:
 | u8 | `major` | |
 | u8 | `minor` | |
 | u8 | `patch` | |
-| u8 | `protocol_version` | 3 (step 10a: bonding, section 5.8); 2 from step 9b (20-byte `SYNC_BEACON`, `start_flags`); 1 before |
+| u8 | `protocol_version` | 4 (step 10b: DFU mode and `DFU_SMP`, section 5.6); 3 from step 10a (bonding, section 5.8); 2 from step 9b (20-byte `SYNC_BEACON`, `start_flags`); 1 before |
 | char[8] | `extra` | e.g. `dev` |
 | char[8] | `git_hash` | |
 | u16 | `max_frame_len` | For the transport that asked |
@@ -324,7 +332,7 @@ Response:
 
 | Type | Field | Notes |
 | --- | --- | --- |
-| u8 | `state` | 0 idle, 1 recording, 2 waiting for `start_at_us`, 3 downloading |
+| u8 | `state` | 0 idle, 1 recording, 2 waiting for `start_at_us`, 3 downloading, 4 DFU mode (protocol 4) |
 | u32 | `session_id` | 0 if idle |
 | u32 | `blocks_written` | This session |
 | u32 | `gap_count` | Number of `GAP` blocks this session |
@@ -538,9 +546,30 @@ measured); see handoff.md section 11.
 **`REBOOT` (0x60)**: request empty. The node answers `OK`, closes any
 session properly, then reboots after about 100 ms.
 
-**`ENTER_DFU` (0x61)**: request empty. The node stops recording, then hands
-over to MCUmgr (SMP) for the firmware upload. The details depend on step 10:
-SMP has its own GATT service and its own USB serial channel.
+**`ENTER_DFU` (0x61)**: request empty (protocol 4, step 10b, [dfu.md](dfu.md) 5).
+- Refused with `BUSY` while recording, waiting for a scheduled start or
+  downloading (stop first); `UNSUPPORTED` on a node without MCUmgr.
+- Otherwise `OK` and the node is in **DFU mode**: the preview stops,
+  `REC_START` and `REC_START_ALL` answer `BUSY`, `DFU_SMP` is accepted.
+  `REC_STATUS` reports state 4. Sent again in DFU mode: `OK`, restarts the
+  idle time.
+- DFU mode ends on a reset (`REBOOT`, or the reset that installs an update),
+  or 10 min after the last `ENTER_DFU` or `DFU_SMP`.
+- Accepted over USB and BLE (the link is encrypted and bonded; MCUboot only
+  installs images signed with the SISMO key).
+
+**`DFU_SMP` (0x62)**: request one SMP packet (MCUmgr, 8-byte SMP header and
+CBOR body, 1 to 2,048 bytes). Response: the SMP reply packet.
+- Only in DFU mode, else `BUSY`; empty or over 2,048 bytes `BAD_LENGTH`;
+  `BUSY` if no SMP buffer is free; `INTERNAL` if MCUmgr did not answer
+  within 5 s or its reply did not fit the frame.
+- An SMP error is not a protocol error: the status is `OK` and the error is
+  in the SMP reply (`rc`, or `err` with SMP version 2).
+- The node runs MCUmgr's image group only (upload, image state: list, mark
+  for install). The host resets the node with `REBOOT`; MCUboot then checks
+  the signature and installs (overwrite-only, the app and network core images
+  in one operation, dfu.md 3).
+- Over BLE a request is at most 64 bytes until step 10b-3.
 
 ### 5.7 Preview events
 

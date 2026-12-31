@@ -12,7 +12,9 @@
  * - a bulk download is pumped with proto_bulk_next() while the transport
  *   has room (USB: a whole encoded frame; BLE: a notification slot);
  * - the live preview follows the configuration, and runs only while a
- *   central listens to Preview and no download runs (P-4).
+ *   central listens to Preview and no download runs (P-4), and never in
+ *   DFU mode (step 10b);
+ * - DFU_SMP requests go to MCUmgr through dfu_smp (step 10b, docs/dfu.md 4).
  *
  * Every call into proto_cmd holds the recorder lock: the log store is
  * shared with the recorder's flash thread. A session started by command
@@ -43,6 +45,7 @@
 #include "anchor.h"
 #include "ble_security.h"
 #include "ble_transport.h"
+#include "dfu_smp.h"
 #include "preview.h"
 #include "proto_frame.h"
 #include "proto_service.h"
@@ -65,8 +68,13 @@ LOG_MODULE_REGISTER(proto_service, LOG_LEVEL_INF);
 #define PS_USB_MAX_FRAME    (PROTO_MAX_FRAME_LEN)
 /* Encoded: COBS overhead, plus a leading and a trailing 0x00. */
 #define PS_ENC_MAX          (PS_USB_MAX_FRAME + (PS_USB_MAX_FRAME / 254U) + 3U)
-/* Requests are small: the largest is REC_START_ALL (34 bytes). */
-#define PS_RX_FRAME_MAX     (256U)
+/* Requests: the largest is DFU_SMP with a 2,048-byte SMP packet (step 10b),
+ * plus the frame header and CRC, encoded (COBS) with room to spare. */
+#define PS_RX_FRAME_MAX     (2112U)
+BUILD_ASSERT(PS_RX_FRAME_MAX >= (PROTO_DFU_SMP_MAX + PROTO_REQ_OVERHEAD +
+                                 ((PROTO_DFU_SMP_MAX + PROTO_REQ_OVERHEAD) /
+                                  254U) + 2U),
+             "a whole DFU_SMP request fits the receive buffers");
 
 #define PS_SETTINGS_KEY     "sismo/cfg"
 #define PS_DIE_UNAVAILABLE  (INT16_MIN)
@@ -370,6 +378,14 @@ static void prv_reboot(void *ctx)
     (void)k_work_schedule(&s_reboot_work, K_MSEC(PS_REBOOT_DELAY_MS));
 }
 
+/* DFU mode (step 10b): the preview stops (prv_follow_state), recording is
+ * refused by proto_cmd. */
+static void prv_enter_dfu(void *ctx)
+{
+    (void)ctx;
+    LOG_INF("DFU mode");
+}
+
 /* ---- Transport --------------------------------------------------------- */
 
 static void prv_send_usb(const uint8_t *frame, size_t len)
@@ -530,7 +546,18 @@ static void prv_follow_state(void)
 {
     static bool     s_was_bulk;
     static uint32_t s_bulk_ms;
+    static bool     s_was_dfu;
     pv_config_t     pv;
+
+    if (s_ctx.dfu_mode != s_was_dfu)
+    {
+        s_was_dfu = s_ctx.dfu_mode;
+        if (!s_was_dfu)
+        {
+            LOG_INF("DFU mode left (no DFU_SMP for %u s)",
+                    (unsigned int)(PROTO_DFU_IDLE_MS / 1000U));
+        }
+    }
 
     if (s_ctx.bulk.active != s_was_bulk)
     {
@@ -559,7 +586,7 @@ static void prv_follow_state(void)
     pv.raw_rate_hz = s_ctx.cfg.raw_rate_hz;
     preview_set_config(&pv);
     preview_set_active(s_ble_ok && (pv.mode != PV_MODE_OFF) &&
-                       !s_ctx.bulk.active &&
+                       !s_ctx.bulk.active && !s_ctx.dfu_mode &&
                        ble_transport_subscribed(BLE_CH_PREVIEW));
     if (s_ble_ok)
     {
@@ -678,7 +705,12 @@ int32_t proto_service_start(void)
     ops.pair_open        = ble_security_pair_open;
     ops.bond_list        = ble_security_bond_list;
     ops.unpair           = ble_security_unpair;
-    /* enter_dfu: step 10b (answers UNSUPPORTED). */
+    /* Firmware update (step 10b, docs/dfu.md): DFU mode and SMP. */
+    if (dfu_smp_init() == 0)
+    {
+        ops.enter_dfu = prv_enter_dfu;
+        ops.dfu_smp   = dfu_smp_request;
+    }
 
     k_work_init_delayable(&s_reboot_work, prv_reboot_handler);
     proto_cobs_rx_init(&s_cobs, s_rx_enc, sizeof(s_rx_enc));

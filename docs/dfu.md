@@ -1,7 +1,7 @@
 # Firmware update (node step 10b): MCUboot and signed DFU
 
 **Status: approved by Denis (2026-12-31), DFU-1 to DFU-6 as proposed.
-10b-1 done (2026-12-31, measurements in `handoff.md` step 10b); next 10b-2.**
+10b-1 and 10b-2 done (2026-12-31, measurements in `handoff.md` step 10b); next 10b-3.**
 
 Requirement (handoff section 3): "MCUboot, DFU over BLE and USB (Zephyr
 MCUmgr)". RD-6: images are signed whatever the BLE option, so a foreign image

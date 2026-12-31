@@ -136,7 +136,13 @@ typedef struct
      *  bond), disconnecting it. -ENOENT if unknown; *left: bonds left. */
     int32_t  (*unpair)(void *ctx, const uint8_t *addr, uint8_t *left);
     void     (*reboot)(void *ctx);     /**< Must defer ~100 ms        */
+    /** DFU mode entered (step 10b); NULL: ENTER_DFU answers UNSUPPORTED. */
     void     (*enter_dfu)(void *ctx);
+    /** One SMP packet (DFU_SMP, DFU mode only): its SMP reply in rsp, at
+     *  most cap bytes. 0 OK, -ENOMEM no SMP buffer free (BUSY), other
+     *  negative values an internal error. */
+    int32_t  (*dfu_smp)(void *ctx, const uint8_t *req, size_t len,
+                        uint8_t *rsp, size_t cap, size_t *rsp_len);
     void     *ctx;
 } proto_ops_t;
 
@@ -186,6 +192,11 @@ typedef struct
     proto_cache_t    cache[PROTO_TRANSPORT_COUNT];
     proto_bulk_t     bulk;
     uint32_t         bulk_stalls;   /**< Downloads cancelled by stall    */
+
+    /* DFU mode (step 10b, docs/dfu.md 5): entered by ENTER_DFU, left on
+     * reset or PROTO_DFU_IDLE_MS after the last ENTER_DFU or DFU_SMP. */
+    bool             dfu_mode;
+    uint32_t         dfu_last_ms;
 } proto_ctx_t;
 
 /** Initialise; cfg is the persisted configuration loaded by the caller. */

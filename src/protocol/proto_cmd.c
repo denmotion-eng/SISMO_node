@@ -29,6 +29,7 @@
 #define PROTO_STATE_RECORDING    (1U)
 #define PROTO_STATE_WAITING      (2U)
 #define PROTO_STATE_DOWNLOADING  (3U)
+#define PROTO_STATE_DFU          (4U)    /* step 10b */
 
 /* ---- Private helpers --------------------------------------------------- */
 
@@ -270,9 +271,9 @@ static uint8_t prv_rec_start(proto_ctx_t *ctx, const proto_frame_t *req,
     {
         return PROTO_ST_RECORDING;
     }
-    if (ctx->bulk.active)
+    if (ctx->bulk.active || ctx->dfu_mode)
     {
-        return PROTO_ST_BUSY;
+        return PROTO_ST_BUSY;   /* a download, or DFU mode (step 10b) */
     }
 
     duration_s = le_get_u32(&p[4]);
@@ -429,6 +430,10 @@ static uint8_t prv_rec_status(const proto_ctx_t *ctx, uint8_t *out,
     else if (ctx->bulk.active)
     {
         state = PROTO_STATE_DOWNLOADING;
+    }
+    else if (ctx->dfu_mode)
+    {
+        state = PROTO_STATE_DFU;
     }
     else
     {
@@ -807,6 +812,61 @@ static uint8_t prv_maintenance(proto_ctx_t *ctx, void (*hook)(void *ctx))
     return PROTO_ST_OK;
 }
 
+/* ---- Firmware update (step 10b, docs/dfu.md 5) ------------------------- */
+
+/* ENTER_DFU: refused while recording, waiting to start or downloading
+ * (DFU-4); otherwise DFU mode, again if already in it (restarts the idle
+ * time). */
+static uint8_t prv_enter_dfu(proto_ctx_t *ctx)
+{
+    if ((ctx->ops.enter_dfu == NULL) || (ctx->ops.dfu_smp == NULL))
+    {
+        return PROTO_ST_UNSUPPORTED;
+    }
+    if (ctx->store->recording || ctx->bulk.active)
+    {
+        return PROTO_ST_BUSY;
+    }
+    ctx->dfu_mode    = true;
+    ctx->dfu_last_ms = prv_now_ms(ctx);
+    ctx->ops.enter_dfu(ctx->ops.ctx);
+    return PROTO_ST_OK;
+}
+
+/* DFU_SMP: one SMP packet to MCUmgr, its reply as the payload. */
+static uint8_t prv_dfu_smp(proto_ctx_t *ctx, const proto_frame_t *req,
+                           uint8_t *out, size_t cap, uint16_t *out_len)
+{
+    size_t  n = 0U;
+    int32_t rc;
+
+    if (ctx->ops.dfu_smp == NULL)
+    {
+        return PROTO_ST_UNSUPPORTED;
+    }
+    if ((req->payload_len == 0U) || (req->payload_len > PROTO_DFU_SMP_MAX))
+    {
+        return PROTO_ST_BAD_LENGTH;
+    }
+    if (!ctx->dfu_mode)
+    {
+        return PROTO_ST_BUSY;
+    }
+    ctx->dfu_last_ms = prv_now_ms(ctx);
+    rc = ctx->ops.dfu_smp(ctx->ops.ctx, req->payload, req->payload_len, out,
+                          cap, &n);
+    if (rc == -ENOMEM)
+    {
+        return PROTO_ST_BUSY;
+    }
+    if ((rc != 0) || (n > cap) || (n > UINT16_MAX))
+    {
+        return PROTO_ST_INTERNAL;
+    }
+    *out_len = (uint16_t)n;
+    return PROTO_ST_OK;
+}
+
 /* ---- Security (step 10a, docs/security.md 4) --------------------------- */
 
 static uint8_t prv_pair_open(const proto_ctx_t *ctx, uint8_t transport,
@@ -1062,8 +1122,11 @@ static uint8_t prv_dispatch(proto_ctx_t *ctx, uint8_t transport,
             st = prv_expect_empty(req);
             if (st == PROTO_ST_OK)
             {
-                st = prv_maintenance(ctx, ctx->ops.enter_dfu);
+                st = prv_enter_dfu(ctx);
             }
+            break;
+        case PROTO_CMD_DFU_SMP:
+            st = prv_dfu_smp(ctx, req, out, cap, out_len);
             break;
         case PROTO_CMD_PAIR_OPEN:
             st = prv_pair_open(ctx, transport, req, out, out_len);
@@ -1215,6 +1278,13 @@ void proto_tick(proto_ctx_t *ctx)
     {
         ctx->bulk.active = false;
         ctx->bulk_stalls++;
+    }
+
+    /* DFU mode left when the host has gone quiet (step 10b). */
+    if (ctx->dfu_mode &&
+        ((prv_now_ms(ctx) - ctx->dfu_last_ms) >= PROTO_DFU_IDLE_MS))
+    {
+        ctx->dfu_mode = false;
     }
 
     if (!ctx->store->recording)

@@ -28,8 +28,11 @@ LOG_MODULE_REGISTER(usb_transport, LOG_LEVEL_INF);
 #error "Devicetree chosen node sismo,proto-uart is missing or disabled"
 #endif
 
-/* RX: requests are small. TX: two whole encoded BULK_DATA frames. */
-#define UT_RX_RING_SIZE     (1024U)
+/* RX: two of the largest requests, an encoded DFU_SMP of 2,054 bytes (step
+ * 10b): the host sends one at USB full speed, faster than the protocol
+ * thread may get to it (1 KB lost bytes of the first upload chunk).
+ * TX: two whole encoded BULK_DATA frames. */
+#define UT_RX_RING_SIZE     (4096U)
 #define UT_TX_RING_SIZE     (8704U)
 #define UT_ISR_CHUNK        (64U)
 
