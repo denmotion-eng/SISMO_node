@@ -141,7 +141,9 @@ SISMO_node/
 7. **USB CDC-ACM transport.** Commands and bulk session download from a small Python PC tool (`tools/sismo_dl.py`) that checks CRCs, gives each sample its own time by interpolating between block timestamps (not from one fitted rate: the sensor rate wanders, RD-4 amendment), resamples nodes onto a common time grid, reports each node's fitted rate as a diagnostic, and exports CSV and the SISMO_web replay format (RD-4).
 8. **BLE transport.** GATT service: command write, response notify, preview notify, bulk read; 2M PHY, large MTU. Test with nRF Connect for Mobile or a Python `bleak` script.
 9. **Time sync.** Filtered `SYNC_BEACON` over GATT (RD-4, amended 2026-12-29: method D, anchor points; spike TS-8 passed 2026-12-29, §11), only after a central exists (XIAO nRF52840 receiver project). Measure the real GATT delay and decide the node's behaviour when beacons are missed. Slew the clock correction, never step it, so block timestamps never jump (RD-4 amendment). Tune the clocks before recording, not during it (proposal in §11, receiver step R6). Until then, stub the timestamp source behind an interface so it can be swapped.
-10. **MCUboot + DFU** over USB and BLE, with signed images. **BLE security (RD-6):** LE Secure Connections bonding with an accept list. Pairing happens only in a pairing window; after that, only bonded centrals can connect, writes and subscriptions need an encrypted link, and unpairing is a USB command, never BLE. Measure the effect on throughput and reconnect time.
+10. Split by Denis 2026-12-30 (SEC-5, `docs/security.md`):
+    - **10a. BLE security (RD-6), with receiver step R8:** LE Secure Connections bonding with an accept list. Pairing happens only in a pairing window (a USB command opens it for 120 s; also the first 5 min after power-up while the node has no bond); after that, only bonded centrals can connect, writes and subscriptions need an encrypted link, and unpairing is a USB command, never BLE. Up to 3 bonds (receiver, bench PC, a spare), one connection at a time. Measure the effect on throughput and reconnect time. Design proposed in `docs/security.md` (node protocol 3).
+    - **10b. MCUboot + DFU** over USB and BLE, with signed images.
 
 ## 10. Rules for working on this repo
 
@@ -342,7 +344,4 @@ SISMO_node/
 - Whether to fit the optional humidity sensor (SHT40) for leak detection.
 - Final module (MDBT53-DB-40, BT40F or assembled board): affects the board overlay only.
 - Enclosure IP67 and the sealed USB-C connector or cap model.
-- BLE security details (RD-6, decide in step 10):
-  - which centrals bond (ZUBoard receiver only, or also PC and phone);
-  - how the pairing window opens (USB command, button, or first minutes after power-up while unbonded);
-  - one or two simultaneous connections.
+- ~~BLE security details (RD-6, decide in step 10)~~ decided by Denis 2026-12-30 (`docs/security.md` SEC-2 to SEC-4): the receiver and the bench PC bond (up to 3 bonds); the window opens by USB command or for 5 min after power-up while unbonded; one connection.
