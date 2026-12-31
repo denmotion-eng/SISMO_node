@@ -95,7 +95,8 @@ ADDR_ALL = 0xFF
 R_CMD = {
     "R_GET_VERSION": 0x80, "R_GET_STATUS": 0x81, "R_SCAN": 0x82,
     "R_GET_NODES": 0x83, "R_SET_NODES": 0x84, "R_SET_TIME": 0x85,
-    "R_GET_TIME": 0x86, "R_REBOOT": 0x8E, "R_ENTER_UF2": 0x8F,
+    "R_GET_TIME": 0x86, "R_GET_BONDS": 0x87, "R_UNPAIR": 0x88,
+    "R_REBOOT": 0x8E, "R_ENTER_UF2": 0x8F,
 }
 R_EVT_NODE_STATE = 0xF0
 R_EVT_SCAN_RESULT = 0xF1
@@ -110,6 +111,15 @@ CLOCK_STATE = {0: "not set", 1: "locking", 2: "locked", 3: "holding",
 # Node GET_TIME sync_state, as the receiver reports it (relay protocol 2,
 # SISMO_receiver relay_protocol.md RP-14); 0xFF = not read yet.
 SYNC_STATE = {0: "not synced", 1: "acquiring", 2: "locked", 0xFF: "unknown"}
+# Link security and pairing errors (relay protocol 4, receiver R8, SISMO_node
+# docs/security.md 5): pair_error is Zephyr's bt_security_err, or 0xFE.
+LINK_SECURITY = {0: "not encrypted", 1: "encrypted", 2: "encrypted, bonded"}
+PAIR_ERROR = {0: "none", 2: "key missing (the node dropped its bond)",
+              6: "pairing refused (the node's window is closed)",
+              9: "pairing refused, reason unspecified (as when the node's "
+                 "window is closed)",
+              0xFE: "no connection (the node filters the "
+              "receiver out: no bond with it)"}
 
 # ---- Log format constants (docs/log_format.md) ---------------------------
 
@@ -543,6 +553,10 @@ class Receiver(Link):
                     ev = parse_node_state(frame.payload)
                     if ev["link_state"] != 2:
                         note = f"down, reason 0x{ev['reason']:02X}"
+                        if ev.get("pair_error"):
+                            pe = ev["pair_error"]
+                            note += (", " + PAIR_ERROR.get(pe, f"pair error "
+                                                           f"{pe}"))
                     elif ev["sync_state"] is None:
                         note = "ready"
                     else:
@@ -616,15 +630,18 @@ def parse_node_state(p: bytes) -> dict:
     """R_NODE_STATE payload (SISMO_receiver relay_protocol.md 5.1).
 
     Relay protocol 1 (receiver R4, R5) sends 5 bytes; protocol 2 (R6) adds
-    u8 sync_state (RP-14). sync_state is None in the 5-byte form; bytes
-    past the known fields are ignored, so a later addition does not break.
+    u8 sync_state (RP-14); protocol 4 (R8) u8 security and u8 pair_error.
+    A field the form does not have is None; bytes past the known fields are
+    ignored, so a later addition does not break.
     """
     if len(p) < 5:
         raise ValueError(f"R_NODE_STATE too short: {len(p)} bytes")
     nid, slot, state, why, wheel = struct.unpack_from("<BBBBB", p)
     return {"node_id": nid, "slot": slot, "link_state": state,
             "reason": why, "wheel": wheel,
-            "sync_state": p[5] if len(p) >= 6 else None}
+            "sync_state": p[5] if len(p) >= 6 else None,
+            "security": p[6] if len(p) >= 8 else None,
+            "pair_error": p[7] if len(p) >= 8 else None}
 
 
 def parse_start_result(p: bytes) -> dict:
@@ -643,9 +660,23 @@ def describe_start_result(r: dict) -> str:
     return f"{out}" + (f" ({per})" if per else "")
 
 
-def receiver_status(rx: Receiver) -> dict:
-    """R_GET_STATUS, decoded."""
-    p = rx.receiver_request("R_GET_STATUS").payload
+def receiver_relay_protocol(rx: Receiver) -> int:
+    """relay_protocol_version from R_GET_VERSION."""
+    return rx.receiver_request("R_GET_VERSION").payload[3]
+
+
+def receiver_status(rx: Receiver, relay_proto: int | None = None) -> dict:
+    """R_GET_STATUS, decoded (relay protocol 1 to 4)."""
+    if relay_proto is None:
+        relay_proto = receiver_relay_protocol(rx)
+    return parse_receiver_status(rx.receiver_request("R_GET_STATUS").payload,
+                                 relay_proto)
+
+
+def parse_receiver_status(p: bytes, relay_proto: int) -> dict:
+    """R_GET_STATUS payload. Relay protocol 4 (R8) adds u8 security to each
+    node entry (27 bytes) and the refused list at the end."""
+    entry = 27 if relay_proto >= 4 else 26
     clock, scanning, count = struct.unpack_from("<BBB", p)
     nodes = []
     for i in range(count):
@@ -653,15 +684,18 @@ def receiver_status(rx: Receiver) -> dict:
         # node's sync_state from protocol 2 (RP-14); 0 reads as not synced,
         # which was true before R6 anyway.
         (slot, nid, wheel, state, addr, atype, rssi, itv, phy, mtu, fwd,
-         drop, sync) = struct.unpack_from("<BBBB6sBbHBHIIB", p, 3 + 26 * i)
+         drop, sync) = struct.unpack_from("<BBBB6sBbHBHIIB", p,
+                                          3 + entry * i)
         nodes.append({"slot": slot, "node_id": nid, "wheel": wheel,
                       "link_state": state,
                       "bt_addr": ":".join(f"{b:02X}" for b in addr[::-1]),
                       "random": bool(atype), "rssi": rssi,
                       "interval_ms": itv * 1.25, "phy_tx": phy & 0x0F,
                       "phy_rx": phy >> 4, "mtu": mtu, "forwarded": fwd,
-                      "dropped": drop, "sync_state": sync})
-    off = 3 + 26 * count
+                      "dropped": drop, "sync_state": sync,
+                      "security": (p[3 + entry * i + 26] if entry == 27
+                                   else None)})
+    off = 3 + entry * count
     dups = []
     for i in range(p[off]):
         nid, addr, atype = struct.unpack_from("<B6sB", p, off + 1 + 8 * i)
@@ -674,8 +708,32 @@ def receiver_status(rx: Receiver) -> dict:
         age_ms = struct.unpack_from("<I", p, off + 1)[0]
         last = parse_start_result(p[off + 5:off + 1 + p[off]])
         last["age_ms"] = age_ms
+    # Relay protocol 4 (R8): the nodes in their 60 s back-off.
+    refused = []
+    if relay_proto >= 4 and off < len(p):
+        off += 1 + p[off]
+        for i in range(p[off]):
+            nid, addr, atype, err = struct.unpack_from("<B6sBB", p,
+                                                       off + 1 + 9 * i)
+            refused.append({"node_id": nid,
+                            "bt_addr": format_bt_addr(addr + bytes([atype])),
+                            "pair_error": err})
     return {"clock_state": clock, "scanning": bool(scanning),
-            "nodes": nodes, "duplicates": dups, "last_start": last}
+            "nodes": nodes, "duplicates": dups, "last_start": last,
+            "refused": refused}
+
+
+def parse_receiver_bonds(p: bytes) -> dict:
+    """R_GET_BONDS payload (relay protocol 4): u8 count, u8 max, then count x
+    (u8[6] addr, u8 type, u8 node_id last seen, 0 unknown)."""
+    count, max_bonds = struct.unpack_from("<BB", p)
+    bonds = []
+    for i in range(count):
+        raw = p[2 + 8 * i:10 + 8 * i]
+        if len(raw) != 8:
+            raise ProtocolError("R_GET_BONDS: payload too short")
+        bonds.append({"bt_addr": format_bt_addr(raw[:7]), "node_id": raw[7]})
+    return {"bonds": bonds, "max": max_bonds}
 
 
 def parse_scan_result(p: bytes) -> dict:
@@ -725,6 +783,20 @@ def cmd_receiver(rx: Link, args) -> None:
     if args.scan is not None:
         receiver_scan(rx, args.scan)
         return
+    if args.bonds:
+        b = parse_receiver_bonds(rx.receiver_request("R_GET_BONDS").payload)
+        print(f"{len(b['bonds'])} of {b['max']} bonds on the receiver")
+        for e in b["bonds"]:
+            who = f"node {e['node_id']}" if e["node_id"] else "node unknown"
+            print(f"  {e['bt_addr']}, {who}")
+        return
+    if args.unpair is not None or args.unpair_all:
+        raw = (bytes(6) + bytes([UNPAIR_ALL]) if args.unpair_all else
+               parse_bt_addr(args.unpair, args.type))
+        left = rx.receiver_request("R_UNPAIR", raw).payload[0]
+        what = "every bond" if args.unpair_all else format_bt_addr(raw)
+        print(f"Receiver unpaired {what}; {left} bonds left")
+        return
     if args.uf2 or args.reboot:
         name = "R_ENTER_UF2" if args.uf2 else "R_REBOOT"
         rx.receiver_request(name)
@@ -737,7 +809,7 @@ def cmd_receiver(rx: Link, args) -> None:
     print(f"Receiver    {major}.{minor}.{patch}-{fixed_str(extra)} (git "
           f"{fixed_str(git)}), relay protocol {proto}, max envelope "
           f"{max_env} B, up to {max_nodes} nodes")
-    st = receiver_status(rx)
+    st = receiver_status(rx, proto)
     print(f"Clock       {CLOCK_STATE.get(st['clock_state'], '?')}, "
           f"scanning {'yes' if st['scanning'] else 'no'}")
     if not st["nodes"]:
@@ -750,7 +822,13 @@ def cmd_receiver(rx: Link, args) -> None:
               f"interval {n['interval_ms']:.2f} ms, PHY tx {n['phy_tx']} "
               f"rx {n['phy_rx']}, MTU {n['mtu']}, events forwarded "
               f"{n['forwarded']}, dropped {n['dropped']}, "
-              f"sync {SYNC_STATE.get(n['sync_state'], n['sync_state'])}")
+              f"sync {SYNC_STATE.get(n['sync_state'], n['sync_state'])}"
+              + ("" if n["security"] is None else
+                 f", {LINK_SECURITY.get(n['security'], n['security'])}"))
+    for r in st["refused"]:
+        print(f"Refused     node {r['node_id']} at {r['bt_addr']}: "
+              f"{PAIR_ERROR.get(r['pair_error'], r['pair_error'])}; "
+              "retried within 60 s")
     for d in st["duplicates"]:
         print(f"Duplicate   node {d['node_id']} at {d['bt_addr']} (not "
               "connected)")
@@ -1695,6 +1773,14 @@ def main(argv: list[str] | None = None) -> None:
                    help="show the node list it connects to")
     p.add_argument("--set-nodes", metavar="IDS",
                    help='set the node list, e.g. "1,2,3,4" ("" = any node)')
+    p.add_argument("--bonds", action="store_true",
+                   help="list the receiver's bonds with the nodes")
+    p.add_argument("--unpair", metavar="ADDR",
+                   help="delete the receiver's bond with this node address")
+    p.add_argument("--type", choices=["random", "public"], default="random",
+                   help="with --unpair: address type (default random)")
+    p.add_argument("--unpair-all", action="store_true",
+                   help="delete every bond of the receiver")
 
     sub.add_parser("info", help="firmware, state, config, temperature")
     sub.add_parser("status", help="recording state")

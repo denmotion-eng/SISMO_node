@@ -292,6 +292,49 @@ def test_receiver_node_state_5_and_6_bytes():
         s.parse_node_state(bytes([3, 1, 2, 0]))
 
 
+def test_receiver_node_state_8_bytes():
+    # Relay protocol 4 (R8): u8 security, u8 pair_error.
+    ev = s.parse_node_state(bytes([3, 0, 0, 0x3E, 1, 0xFF, 0, 0xFE]))
+    assert (ev["reason"], ev["security"], ev["pair_error"]) == (0x3E, 0, 0xFE)
+    assert s.parse_node_state(bytes([3, 1, 2, 0, 2, 2]))["security"] is None
+
+
+def _status_payload(entry_len: int, refused: bytes = b"") -> bytes:
+    node = bytearray(entry_len)
+    node[0:4] = bytes([0, 1, 1, 2])                   # slot, id, wheel, ready
+    node[4:10] = bytes([0xF9, 0xC5, 0xE5, 0x1F, 0xAE, 0xEC])
+    node[10] = 1                                      # random
+    node[25] = 2                                      # locked
+    if entry_len == 27:
+        node[26] = 2                                  # bonded
+    return bytes([2, 0, 1]) + bytes(node) + bytes([0, 0]) + refused
+
+
+def test_receiver_status_relay_3_and_4():
+    old = s.parse_receiver_status(_status_payload(26), 3)
+    assert old["nodes"][0]["sync_state"] == 2
+    assert old["nodes"][0]["security"] is None
+    assert old["refused"] == []
+    ref = bytes([1, 4, 1, 2, 3, 4, 5, 6, 1, 0xFE])   # one refused node
+    new = s.parse_receiver_status(_status_payload(27, ref), 4)
+    assert new["nodes"][0]["bt_addr"] == "EC:AE:1F:E5:C5:F9"
+    assert new["nodes"][0]["security"] == 2
+    assert new["refused"] == [{"node_id": 4,
+                               "bt_addr": "06:05:04:03:02:01 (random)",
+                               "pair_error": 0xFE}]
+
+
+def test_receiver_bonds():
+    p = bytes([2, 8]) + bytes([1, 2, 3, 4, 5, 6, 1, 3]) + bytes(8)
+    b = s.parse_receiver_bonds(p)
+    assert b["max"] == 8
+    assert b["bonds"][0] == {"bt_addr": "06:05:04:03:02:01 (random)",
+                             "node_id": 3}
+    assert b["bonds"][1]["node_id"] == 0
+    with pytest.raises(s.ProtocolError):
+        s.parse_receiver_bonds(p[:-1])
+
+
 class StartLink(s.Link):
     """Answers REC_START with a status chosen from the request it gets."""
 
