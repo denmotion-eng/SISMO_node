@@ -34,9 +34,18 @@ nrfutil sdk-manager toolchain launch --ncs-version v3.4.3 --chdir C:\ncs\v3.4.3 
     west build --sysbuild -p always -b nrf5340dk/nrf5340/cpuapp -d C:\git\SISMO_node\build C:\git\SISMO_node
 ```
 
-Sysbuild builds two images: the application (`build/SISMO_node`, app core)
-and `ipc_radio` (`build/ipc_radio`, network core, BLE controller over IPC).
-`west flash -d build` programs both.
+The images are signed (step 10b, `docs/dfu.md`): set the environment variable
+`SISMO_KEY_DIR` to the folder holding `sismo_mcuboot_p256.pem` and
+`sismo_b0n_p256.pem` (on the bench PC `C:/Users/denis/.sismo/keys`, never in
+the repo). Without them, or with a key from the SDK, the build stops. VS Code
+must be restarted after setting the variable.
+
+Sysbuild builds four images: MCUboot (`build/mcuboot`) and the application
+(`build/SISMO_node`) on the app core, b0n (`build/b0n`, the network core's
+bootloader) and `ipc_radio` (`build/ipc_radio`, BLE controller over IPC) on
+the network core. `west flash -d build` programs all four by SWD; the
+settings partition is not erased. `build/dfu_application.zip` holds the
+signed app and network images for an update.
 
 Logs come out on the DK's J-Link virtual COM port (uart0, 115200 8N1).
 

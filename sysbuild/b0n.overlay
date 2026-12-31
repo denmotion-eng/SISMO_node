@@ -1,0 +1,12 @@
+/*
+ * b0n, the network core bootloader (step 10b, docs/dfu.md section 2):
+ * network core partitions.
+ */
+
+#include "../boards/sismo_partitions_nrf5340dk_cpunet.dtsi"
+
+/ {
+	chosen {
+		zephyr,code-partition = &b0n_partition;
+	};
+};

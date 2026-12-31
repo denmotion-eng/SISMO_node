@@ -8,7 +8,8 @@
  * changing the sources.
  *
  * Log flash: the DK's onboard MX25R64 on QSPI (node mx25r64, described by
- * the board files); partition sismo_log below (step 6).
+ * the board files); partition sismo_log (step 6) in
+ * sismo_partitions_nrf5340dk_cpuapp.dtsi, with the MCUboot slots (step 10b).
  *
  * Command protocol: CDC-ACM on the nRF5340 USB device (step 7).
  */
@@ -56,21 +57,11 @@
 	};
 };
 
-/* Flash log (step 6): the whole onboard MX25R64, 8 MB, on QSPI. Must start
- * on a 64 KB boundary (RD-2). If MCUboot later puts its secondary slot on
- * this chip (step 10), the log partition shrinks. */
-&mx25r64 {
-	partitions {
-		compatible = "fixed-partitions";
-		#address-cells = <1>;
-		#size-cells = <1>;
-
-		sismo_log: partition@0 {
-			label = "sismo_log";
-			reg = <0x00000000 DT_SIZE_M(8)>;
-		};
-	};
-};
+/* Flash partitions (step 10b, docs/dfu.md section 2): MCUboot, the app
+ * slot and the settings on the internal flash; the flash log (step 6,
+ * sismo_log, 7,008 KB from the start of the MX25R64, on a 64 KB boundary
+ * as RD-2 asks) and the two update slots on the QSPI. Shared with MCUboot. */
+#include "sismo_partitions_nrf5340dk_cpuapp.dtsi"
 
 /* Command protocol over USB (step 7): CDC-ACM on the nRF5340's own USB
  * device (the DK's "nRF5340 USB" connector), framed with COBS

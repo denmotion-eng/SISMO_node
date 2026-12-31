@@ -1,0 +1,12 @@
+/*
+ * MCUboot (step 10b, docs/dfu.md): the same partitions as the app, and
+ * MCUboot runs from boot_partition.
+ */
+
+#include "../boards/sismo_partitions_nrf5340dk_cpuapp.dtsi"
+
+/ {
+	chosen {
+		zephyr,code-partition = &boot_partition;
+	};
+};

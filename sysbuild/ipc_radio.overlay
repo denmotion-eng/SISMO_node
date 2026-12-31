@@ -1,0 +1,12 @@
+/*
+ * ipc_radio, the network core image (step 10b, docs/dfu.md section 2):
+ * network core partitions with b0n.
+ */
+
+#include "../boards/sismo_partitions_nrf5340dk_cpunet.dtsi"
+
+/ {
+	chosen {
+		zephyr,code-partition = &s0_partition;
+	};
+};

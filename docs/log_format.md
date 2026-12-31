@@ -35,12 +35,14 @@ Capacity (3 axes × int16 at 3200 Hz, 676 samples per block):
 
 | Flash | Log blocks | At 3200 Hz | At 1600 Hz |
 | --- | --- | --- | --- |
-| DK MX25R64 (8 MB, whole chip) | 2 044 | 7.2 min | 14.4 min |
-| W25Q512JV (64 MB) | 16 380 | 57.7 min | 115 min |
+| DK MX25R64 (7,008 KB of 8 MB, step 10b) | 1 748 | 6.2 min | 12.3 min |
+| W25Q512JV (64 MB less 1,184 KB of update slots) | 16 084 | 56.6 min | 113 min |
 
 The DK flash cannot hold a full 20-minute drive at 3200 Hz. That is fine for
-bench work (step 6) but worth knowing. If MCUboot later puts its secondary
-slot on the same chip (step 10), the log partition shrinks accordingly.
+bench work (step 6) but worth knowing. Since step 10b, MCUboot's two update
+slots (928 KB app, 256 KB network core) sit at the end of the same chip, so
+the log partition ends there (`docs/dfu.md` section 2; before 10b it was
+the whole chip, 2 044 log blocks).
 
 ## 3. Block layout
 

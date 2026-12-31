@@ -1,0 +1,19 @@
+# Sysbuild Kconfig of the SISMO node (step 10b, docs/dfu.md section 6).
+#
+# The signing keys are never in the repo: the build takes them from the
+# folder named by the environment variable SISMO_KEY_DIR (on the bench PC
+# C:/Users/denis/.sismo/keys). sysbuild.cmake stops the build if a key is
+# missing or is the public NCS default.
+
+config BOOT_SIGNATURE_KEY_FILE
+	default "$(SISMO_KEY_DIR)/sismo_mcuboot_p256.pem"
+
+config SECURE_BOOT_SIGNING_KEY_FILE
+	default "$(SISMO_KEY_DIR)/sismo_b0n_p256.pem"
+
+# Devicetree partitions (boards/sismo_partitions_*.dtsi); Partition Manager
+# is deprecated in NCS v3.4.3.
+config PARTITION_MANAGER
+	default n
+
+source "$(ZEPHYR_BASE)/share/sysbuild/Kconfig"
