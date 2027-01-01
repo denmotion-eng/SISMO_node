@@ -60,7 +60,7 @@ class Bench:
             self.r.addr = dl.ADDR_RECEIVER
 
     def node_state(self) -> int:
-        return struct.unpack("<qBiI", self.node("GET_TIME").payload)[1]
+        return struct.unpack_from("<qBiI", self.node("GET_TIME").payload)[1]
 
     def ready(self) -> bool:
         st = dl.receiver_status(self.r)

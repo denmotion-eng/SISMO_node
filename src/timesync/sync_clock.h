@@ -133,6 +133,7 @@ typedef struct
     bool     have_beacon;
     int64_t  last_beacon_us;   /* last beacon of the model's receiver     */
     double   last_err_us;      /* fit - clock at the last beacon (or the step) */
+    double   last_slew;        /* r - b at the last beacon; 0 after a step  */
 
     bool     recording;
     bool     session_synced;

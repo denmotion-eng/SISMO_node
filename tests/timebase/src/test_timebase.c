@@ -5,6 +5,7 @@
  *          section 11, 2026-12-25).
  */
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -64,4 +65,28 @@ ZTEST(timebase, test_from_local_is_identity_until_step_9)
 
     zassert_equal(timebase_from_local(42LL, &synced), 42LL, "identity");
     zassert_false(synced, "not synced before step 9");
+}
+
+/* GET_TIME rate_ppb and slew_ppb (2027-01-01): none before the clock is
+ * acquired; then the rate applied, about the two crystals' difference. */
+ZTEST(timebase, test_status_rate_and_slew_in_ppb)
+{
+    const int64_t     t0 = 1798675200000000LL;
+    const double      rate = 32.7e-6;
+    timebase_status_t st;
+    int64_t           t;
+    uint32_t          i;
+
+    timebase_status(0, &st);
+    zassert_equal(st.rate_ppb, TIMEBASE_PPB_NONE);
+    zassert_equal(st.slew_ppb, TIMEBASE_PPB_NONE);
+    for (i = 0U; i < 5U; i++)
+    {
+        t = 20000000LL + ((int64_t)i * 1000000LL);
+        timebase_beacon(t, t0 + t + (int64_t)llround((double)t * rate), 0U,
+                        0x11C10F9AU, t, NULL);
+    }
+    timebase_status(t, &st);
+    zassert_within(st.rate_ppb, 32700, 50, "rate %d ppb", st.rate_ppb);
+    zassert_equal(st.slew_ppb, 0, "acquire steps onto the fit");
 }

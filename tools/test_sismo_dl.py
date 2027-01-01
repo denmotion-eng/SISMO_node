@@ -497,3 +497,18 @@ def test_parse_bond_list():
     assert s.parse_bond_list(struct.pack("<BBHB", 0, 3, 0, 0))["bonds"] == []
     with pytest.raises(s.ProtocolError):
         s.parse_bond_list(struct.pack("<BBHB", 1, 3, 0, 0) + a[:3])
+
+def test_get_time_17_and_25_bytes():
+    # protocol.md 5.5: rate_ppb and slew_ppb appended (2027-01-01), found by
+    # the length; 0x80000000 before the node's clock is acquired.
+    base = struct.pack("<qBiI", 1798675200000000, 2, -3, 400)
+    old = s.parse_get_time(base)
+    assert (old["sync_state"], old["last_correction_us"]) == (2, -3)
+    assert (old["rate_ppb"], old["slew_ppb"]) == (None, None)
+    new = s.parse_get_time(base + struct.pack("<ii", 32700, -12))
+    assert (new["rate_ppb"], new["slew_ppb"], new["ms_since_sync"]) == (
+        32700, -12, 400)
+    none = s.parse_get_time(base + struct.pack("<ii", s.PPB_NONE, s.PPB_NONE))
+    assert (none["rate_ppb"], none["slew_ppb"]) == (None, None)
+    with pytest.raises(ValueError):
+        s.parse_get_time(base[:16])

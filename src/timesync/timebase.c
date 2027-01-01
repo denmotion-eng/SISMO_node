@@ -8,6 +8,7 @@
  * session start and stop, under the lock (a few floating-point operations).
  */
 
+#include <math.h>
 #include <stddef.h>
 
 #include <zephyr/kernel.h>
@@ -79,11 +80,30 @@ bool timebase_session_degraded(void)
     return d;
 }
 
+/* A rate (s/s) in ppb, clamped to i32 (never TIMEBASE_PPB_NONE itself). */
+static int32_t prv_ppb(double rate)
+{
+    double ppb = rate * 1.0e9;
+
+    if (ppb >= (double)INT32_MAX)
+    {
+        return INT32_MAX;
+    }
+    if (ppb <= (double)(INT32_MIN + 1))
+    {
+        return INT32_MIN + 1;
+    }
+    return (int32_t)floor(ppb + 0.5);
+}
+
 void timebase_status(int64_t now_local_us, timebase_status_t *st)
 {
     k_spinlock_key_t key;
     double           err;
     int64_t          since;
+    bool             model;
+    double           rate;
+    double           slew;
 
     if (st == NULL)
     {
@@ -94,7 +114,13 @@ void timebase_status(int64_t now_local_us, timebase_status_t *st)
     err       = s_clock.last_err_us;
     since     = s_clock.have_beacon ? (now_local_us - s_clock.last_beacon_us)
                                     : -1;
+    model     = s_clock.have_model;
+    rate      = s_clock.r;
+    slew      = s_clock.last_slew;
     k_spin_unlock(&s_lock, key);
+
+    st->rate_ppb = model ? prv_ppb(rate) : TIMEBASE_PPB_NONE;
+    st->slew_ppb = model ? prv_ppb(slew) : TIMEBASE_PPB_NONE;
 
     if (err > (double)INT32_MAX)
     {

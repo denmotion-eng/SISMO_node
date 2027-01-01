@@ -66,8 +66,12 @@ static bool     g_clock_recording;
 static int32_t fake_get_time(void *ctx, proto_time_t *t)
 {
     ARG_UNUSED(ctx);
-    t->now_us     = 0;
-    t->sync_state = g_sync_state;
+    t->now_us             = 0;
+    t->sync_state         = g_sync_state;
+    t->last_correction_us = -3;
+    t->ms_since_sync      = 400U;
+    t->rate_ppb           = 32700;
+    t->slew_ppb           = -12;
     return 0;
 }
 
@@ -1346,4 +1350,17 @@ ZTEST(protocol, test_dfu_refused_while_waiting)
     zassert_equal(start_at(7U, 5U, 3000000, 0U), PROTO_ST_OK, "");
     zassert_equal(rec_state(), 2U, "waiting");
     zassert_equal(cmd0(PROTO_CMD_ENTER_DFU), PROTO_ST_BUSY, "waiting to start");
+}
+/* GET_TIME: 25 bytes since 2027-01-01, rate_ppb and slew_ppb appended to the
+ * 17 of protocol 2 (same version: hosts read them by the length). */
+ZTEST(protocol, test_get_time_has_rate_and_slew)
+{
+    g_sync_state = PROTO_SYNC_LOCKED;
+    zassert_equal(cmd0(PROTO_CMD_GET_TIME), PROTO_ST_OK);
+    zassert_equal(g_r.payload_len, 25U);
+    zassert_equal(g_r.payload[8], PROTO_SYNC_LOCKED);
+    zassert_equal((int32_t)le_get_u32(&g_r.payload[9]), -3);
+    zassert_equal(le_get_u32(&g_r.payload[13]), 400U);
+    zassert_equal((int32_t)le_get_u32(&g_r.payload[17]), 32700);
+    zassert_equal((int32_t)le_get_u32(&g_r.payload[21]), -12);
 }

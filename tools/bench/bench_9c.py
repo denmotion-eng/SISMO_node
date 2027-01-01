@@ -71,7 +71,7 @@ class Bench:
         t_req = pc_us()
         f = self.node("GET_TIME")
         t_rsp = pc_us()
-        now, st, corr, since = struct.unpack("<qBiI", f.payload)
+        now, st, corr, since = struct.unpack_from("<qBiI", f.payload)
         return {"state": st, "corr": corr, "since": since,
                 "vs_pc_ms": (now - (t_req + t_rsp) // 2) / 1000.0}
 

@@ -192,6 +192,7 @@ static void prv_step(sync_clock_t *c, const sync_fit_t *f, int64_t now_us)
     c->boot_id    = f->boot_id;
     c->epoch      = f->epoch;
     c->last_err_us = err;
+    c->last_slew   = 0.0;   /* the clock is on the fit */
 }
 
 static double prv_slew(sync_clock_t *c, const sync_fit_t *f, int64_t now_us)
@@ -221,6 +222,7 @@ static double prv_slew(sync_clock_t *c, const sync_fit_t *f, int64_t now_us)
     }
     c->r           = f->b + corr;
     c->last_err_us = err;
+    c->last_slew   = corr;
     return err;
 }
 

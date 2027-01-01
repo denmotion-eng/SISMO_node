@@ -46,7 +46,12 @@ typedef struct
     uint8_t  state;              /**< 0 none, 1 acquiring, 2 locked        */
     int32_t  last_correction_us; /**< Last step or slew error, us           */
     uint32_t ms_since_sync;      /**< Since the last beacon used; UINT32_MAX never */
+    int32_t  rate_ppb;           /**< Rate applied (r), ppb; TIMEBASE_PPB_NONE before acquire */
+    int32_t  slew_ppb;           /**< Its tracking slew (r - b), ppb; TIMEBASE_PPB_NONE too  */
 } timebase_status_t;
+
+/** rate_ppb and slew_ppb before the clock is acquired (GET_TIME 0x80000000). */
+#define TIMEBASE_PPB_NONE INT32_MIN
 
 /**
  * Map a local time to the log time base.

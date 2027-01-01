@@ -794,7 +794,9 @@ static uint8_t prv_get_time(const proto_ctx_t *ctx, uint8_t *out,
     out[8] = t.sync_state;
     le_put_i32(&out[9], t.last_correction_us);
     le_put_u32(&out[13], t.ms_since_sync);
-    *out_len = 17U;
+    le_put_i32(&out[17], t.rate_ppb);  /* appended 2027-01-01, same version */
+    le_put_i32(&out[21], t.slew_ppb);
+    *out_len = 25U;
     return PROTO_ST_OK;
 }
 

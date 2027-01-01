@@ -352,6 +352,11 @@ SISMO_node/
     differs from the preview-based offset by only the preview's own delay, −100 to −125 ms
     (filtering, batching, BLE). So `GET_TIME` (± half its round trip) is the reference for
     putting flash data on UTC; the preview offset is late by that delay.
+- ~~`GET_TIME` rate and slew~~ decided by Denis 2027-01-01 (both fields, no version bump) and
+  built: `rate_ppb` and `slew_ppb` appended (25 bytes), because `last_correction_us` reads 0 once
+  locked (the error is under 1 µs). `protocol.md` section 5.5. Measured on the DK through the
+  receiver: rate +34,101 to +34,254 ppb, slew −9 to +10 ppb. App flash 426,188 B (+256 against
+  10b-4), RAM 329,536 B (+8). Host tests 120 (was 117), PC tool 57 with `test_sismo_smp.py`.
 - Charger chip (affects battery commands and power management). Bench setup uses the Adafruit 4755 (BQ24074) breakout.
 - Whether to fit the optional humidity sensor (SHT40) for leak detection.
 - Final module (MDBT53-DB-40, BT40F or assembled board): affects the board overlay only.

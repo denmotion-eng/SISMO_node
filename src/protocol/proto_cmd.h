@@ -63,6 +63,8 @@ typedef struct
     uint8_t  sync_state;      /**< PROTO_SYNC_*: none, acquiring, locked */
     int32_t  last_correction_us;
     uint32_t ms_since_sync;
+    int32_t  rate_ppb;        /**< Rate applied to follow the receiver; INT32_MIN none */
+    int32_t  slew_ppb;        /**< Its tracking slew; INT32_MIN none                 */
 } proto_time_t;
 
 /** Persisted configuration (Zephyr settings in the firmware). */

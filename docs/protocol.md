@@ -16,6 +16,8 @@ unchanged; over BLE, commands now need an encrypted link (section 3.2).
 [dfu.md](dfu.md)): `ENTER_DFU` defined (DFU mode), the new `DFU_SMP` carrying MCUmgr SMP
 packets for the firmware update, `REC_STATUS` state 4 (section 5.6). Requests over USB may
 now be up to 2,054 bytes (a `DFU_SMP`). Frames and every other command are unchanged.
+`GET_TIME` grows to 25 bytes on the same version (2027-01-01, section 5.5): `rate_ppb` and
+`slew_ppb`, found by the length.
 Decisions marked **P-n** were accepted as proposed and are listed at the end. Block and session
 formats are in [log_format.md](log_format.md).
 
@@ -535,6 +537,36 @@ Response:
 | u8 | `sync_state` | 0 none (no beacon yet), 1 acquiring (or holdover past 60 s), 2 locked. Starts need 2 or `allow_unsynced` |
 | i32 | `last_correction_us` | Clock error at the last beacon used (fit minus clock, before the slew), or the last step; clamped to i32 (the first step is the whole UTC offset) |
 | u32 | `ms_since_sync` | Since the last beacon of the clock's receiver; `0xFFFFFFFF` if none |
+
+**The node's rate and slew in `GET_TIME`** (2027-01-01, decided by Denis the same day: both
+fields, no new `protocol_version`; built). Two fields appended to the response (17 → 25 bytes):
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| i32 | `rate_ppb` | The rate the node applies to follow the receiver clock, `r` of `sync_clock.h` × 10⁹: how much faster (+) or slower (−) the receiver clock runs than the node's crystal. About the two crystals' difference (the DK against the XIAO: about +30,000 ppb). `0x80000000` before the clock is acquired |
+| i32 | `slew_ppb` | The tracking correction in it, (`r` − `b`) × 10⁹: the rate added on top of the fit's rate to bring the clock back onto the fit, `err / SC_TRACK_TAU_S` capped at ±20,000 ppb (20 ppm). + when the clock was behind the fit (sped up). 0 right after a step (the clock is put on the fit); `0x80000000` before the clock is acquired |
+
+- **Why:** `last_correction_us` is the error in whole µs. Once locked the error is well under
+  1 µs, so it reads 0 at every beacon (600 readings out of 600 in 10 min, SISMO_web diagnostics
+  page, 2027-01-01) although the node keeps slewing. With `SC_TRACK_TAU_S` 60 s, an error of
+  0.1 µs gives a slew of about 1.7 ppb: `slew_ppb` shows the loop working at 1 ppb resolution, and
+  its sign and size say whether a node is drifting away (the cap, ±20,000, is reached only far
+  off). `rate_ppb` follows the crystals over hours and with temperature (handoff 9, not yet
+  measured): a node whose crystal moves fast shows it there first.
+- **Nothing else changes in the loop:** `rate_ppb` is the clock's `r`, already kept; `slew_ppb`
+  needs one value more in `sync_clock_t`, the correction `prv_slew()` computes (`corr`), kept
+  beside `last_err_us` and read under the same spinlock. Both hold their values between beacons,
+  as `last_correction_us`.
+- **Hosts:** the fields are found by the response length (25 bytes), so no new
+  `protocol_version` (as for R7's scheduled start, same version). Today's readers: the receiver
+  (`nt_parse_get_time`, length at least 17: unchanged) and SISMO_web (`struct.unpack_from`:
+  unchanged) accept the longer answer; `sismo_dl.py` unpacks exactly 17 bytes and is updated in
+  the same step (prints both when present).
+- **Then, in SISMO_web:** `slew_ppb` and `rate_ppb` in the diagnostics nodes table, and the chart
+  "Node clock corrections" in ppb from `slew_ppb` (contract minor version).
+- **Measured (DK node 1 through the receiver, locked, 6 reads over 50 s):** `rate_ppb` +34,101 to
+  +34,254 (the DK crystal against the XIAO's), `slew_ppb` −9 to +10 (a clock error of about
+  ±0.6 µs at 60 s), `last_correction_us` 0 each time.
 
 `now_us` is on the same time base as the sample timestamps (TIMER2 on the HFXO, through
 `timebase_from_local()`), and so is a session's `start_us`. Before 2026-12-25 it read the

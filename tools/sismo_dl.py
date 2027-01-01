@@ -646,6 +646,25 @@ class Receiver(Link):
             self.addr = node
 
 
+PPB_NONE = -0x80000000  # GET_TIME rate_ppb, slew_ppb before the clock is acquired
+
+
+def parse_get_time(p: bytes) -> dict:
+    """GET_TIME (protocol.md 5.5): 17 bytes, then (2027-01-01, same protocol
+    version) i32 rate_ppb and i32 slew_ppb; those are None in a 17-byte answer
+    or before the node's clock is acquired."""
+    if len(p) < 17:
+        raise ValueError(f"GET_TIME payload {len(p)} bytes, need 17")
+    now_us, sync, corr, since = struct.unpack_from("<qBiI", p)
+    rate = slew = None
+    if len(p) >= 25:
+        rate, slew = struct.unpack_from("<ii", p, 17)
+        rate = None if rate == PPB_NONE else rate
+        slew = None if slew == PPB_NONE else slew
+    return {"now_us": now_us, "sync_state": sync, "last_correction_us": corr,
+            "ms_since_sync": since, "rate_ppb": rate, "slew_ppb": slew}
+
+
 def parse_node_state(p: bytes) -> dict:
     """R_NODE_STATE payload (SISMO_receiver relay_protocol.md 5.1).
 
@@ -941,11 +960,15 @@ def cmd_info(node: Node, args) -> None:
         print(f"Battery     {mv} mV, {pct} %, charging {bool(chg)}")
     else:
         print(f"Battery     {STATUS.get(bat.status, bat.status)}")
-    now_us, sync, corr, since = struct.unpack(
-        "<qBiI", node.request("GET_TIME").payload)
+    t = parse_get_time(node.request("GET_TIME").payload)
+    since = t["ms_since_sync"]
     ago = "never" if since == 0xFFFFFFFF else f"{since / 1000:.1f} s ago"
-    print(f"Time        {now_us / 1e6:.6f} s ({SYNC_STATE.get(sync, sync)}; "
-          f"last beacon {ago}, last correction {corr} µs)")
+    rate = "" if t["rate_ppb"] is None else (
+        f", rate {t['rate_ppb']:+d} ppb, slew {t['slew_ppb']:+d} ppb")
+    print(f"Time        {t['now_us'] / 1e6:.6f} s "
+          f"({SYNC_STATE.get(t['sync_state'], t['sync_state'])}; "
+          f"last beacon {ago}, last correction "
+          f"{t['last_correction_us']} µs{rate})")
 
 
 def cmd_list(node: Node, args) -> None:

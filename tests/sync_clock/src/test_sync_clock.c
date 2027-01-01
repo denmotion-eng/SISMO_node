@@ -377,3 +377,30 @@ ZTEST(sync_clock, test_lock_lost_when_noisy)
     prv_beacons(&s, SF_N);
     zassert_equal(sc_state(&s.c, s.t - S_US), SC_STATE_ACQUIRING);
 }
+
+/* GET_TIME rate_ppb and slew_ppb (2027-01-01): the slew is r - b, 0 after a
+ * step, the tracking correction (capped) once locked; r follows the rate. */
+ZTEST(sync_clock, test_slew_is_the_correction_on_the_fit_rate)
+{
+    sim_t    s;
+    uint32_t i;
+
+    prv_init(&s);
+    prv_beacons(&s, 3U);
+    zassert_equal(s.c.last_slew, 0.0, "acquire steps: on the fit");
+    zassert_within(s.c.r, SIM_RATE, 1.0e-6, "r %g", s.c.r);
+    prv_beacons(&s, SF_N);
+    zassert_equal(sc_state(&s.c, s.t - S_US), SC_STATE_LOCKED);
+    zassert_true(fabs(s.c.last_slew) < 1.0e-8, "on the fit: tiny slew %g",
+                 s.c.last_slew);
+    zassert_within(s.c.r - s.f.b, s.c.last_slew, 1.0e-15, "r - b");
+
+    sc_session(&s.c, true, true);  /* recording: slew only, never a step */
+    s.shift_us = 200;          /* the receiver jumps ahead: the clock is behind */
+    for (i = 0U; i < 5U; i++)
+    {
+        zassert_equal(prv_beacon(&s), SC_RES_SLEW);
+        zassert_true(s.c.last_slew > 0.0, "sped up, beacon %u", i);
+        zassert_true(s.c.last_slew <= SC_SLEW_MAX, "capped, beacon %u", i);
+    }
+}

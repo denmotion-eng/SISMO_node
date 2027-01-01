@@ -363,6 +363,8 @@ static int32_t prv_get_time(void *ctx, proto_time_t *t)
     t->sync_state         = st.state;
     t->last_correction_us = st.last_correction_us;
     t->ms_since_sync      = st.ms_since_sync;
+    t->rate_ppb           = st.rate_ppb;
+    t->slew_ppb           = st.slew_ppb;
     return 0;
 }
 
