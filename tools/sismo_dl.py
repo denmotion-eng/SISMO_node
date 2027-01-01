@@ -1440,7 +1440,19 @@ def cmd_dfu(node: Link, args) -> None:
 
     node.request("ENTER_DFU")
     s = Smp(node)
-    print("Slots before:\n" + describe_slots(s.state()))
+    before = s.state()
+    print("Slots before:\n" + describe_slots(before))
+    # An image already running cannot be marked for install (SMP rc 33):
+    # skip it. Only the app's running hash is listed (image 0 slot 0); the
+    # network core image is always sent.
+    running = [i for i in images if slot_hash(before, i.image, 0) == i.hash]
+    for img in running:
+        print(f"Image {img.image} is running already: not sent")
+    images = [i for i in images if i not in running]
+    if not images:
+        node.request("REBOOT")  # leave DFU mode
+        print("Nothing to update")
+        return
 
     t_all = time.monotonic()
     for img in images:
@@ -1495,7 +1507,8 @@ def cmd_dfu(node: Link, args) -> None:
         missing = [i.image for i in images
                    if slot_hash(now, i.image, 0) != i.hash and i.image == 0]
         # The network core image is copied out of its slot by MCUboot and
-        # is not listed as running (step 10b-4 checks it).
+        # is not listed as running: the app cannot read its version (check
+        # it by behaviour, docs/handoff.md 10b-4).
         back.request("REBOOT")  # leave DFU mode
         if missing:
             raise SystemExit("dfu: not installed (MCUboot refused it or kept "

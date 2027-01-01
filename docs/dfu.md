@@ -1,7 +1,7 @@
 # Firmware update (node step 10b): MCUboot and signed DFU
 
 **Status: approved by Denis (2026-12-31), DFU-1 to DFU-6 as proposed.
-10b-1 to 10b-3 done (2026-12-31, measurements in `handoff.md` step 10b); next 10b-4.**
+10b-1 to 10b-4 done (2026-12-31, measurements in `handoff.md` step 10b): step 10b done.**
 
 Requirement (handoff section 3): "MCUboot, DFU over BLE and USB (Zephyr
 MCUmgr)". RD-6: images are signed whatever the BLE option, so a foreign image
@@ -103,8 +103,10 @@ upload. From MCUboot's overwrite-only code in NCS v3.4.3
   the QSPI failing): MCUboot stays in the bootloader, recovery by SWD.
 - **Network core:** the image goes to it through shared RAM (PCD), and b0n
   checks it before starting it. MCUboot erases the secondary's header and
-  trailer only after that hand-over, so the same restart is expected; not
-  traced in full, tested in 10b-4 (a power cut during the install).
+  trailer only after that hand-over, so the same restart is expected.
+  **Tested in 10b-4** (an SWD system reset 4.7 s into the network-core copy):
+  the next boot found the app done and image 1 still marked, erased the
+  network core's slot and copied it again from the start, then booted.
 
 If Denis prefers the revert: swap-using-offset for the app alone, the
 network core updated on its own, rarely (only when NCS or `ipc_radio.conf`
